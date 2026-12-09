@@ -47,3 +47,6 @@ promos/
 *.tgz
 **/google-services.json
 **/GoogleService-Info.plist
+
+# Documentos privados (exportados de WhatsApp, contactos)
+Documentos/
