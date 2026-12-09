@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ruky-config
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    version: v1
+data:
+  NODE_ENV: production
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  LOG_LEVEL: info
+  AUTH_SERVICE_URL: http://auth-service:3001
+  CATALOG_SERVICE_URL: http://catalog-service:3003
+  BOOKING_SERVICE_URL: http://booking-service:3004
+  MATCHING_SERVICE_URL: http://matching-service:3005
+  PRICING_SERVICE_URL: http://pricing-service:3006
+  LOCATION_SERVICE_URL: http://location-service:3007
+  PAYMENT_SERVICE_URL: http://payment-service:3009
+  RATING_SERVICE_URL: http://rating-service:3010
+  NOTIFICATION_SERVICE_URL: http://notification-service:3011
+  DISPATCH_SERVICE_URL: http://dispatch-service:3008
+  ADMIN_BFF_URL: http://admin-bff:3012
+  PRIVATE_RIDE_ENABLED: "true"

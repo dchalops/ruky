@@ -1,0 +1,278 @@
+_format_version: "3.0"
+_transform: true
+
+services:
+  # Auth Service
+  - name: auth-service
+    url: http://auth-service:3001
+    routes:
+      - name: auth-routes
+        paths:
+          - /api/v1/auth
+        strip_path: false
+      # Admin login (/api/v1/admin/auth/*) goes through admin-bff's gateway, which
+      # rewrites it to /api/v1/auth/* (auth-service has no /api/v1/admin/auth routes).
+
+  # User Service (perfiles de cliente y conductor)
+  - name: user-service
+    url: http://user-service:3002
+    routes:
+      - name: user-routes
+        paths:
+          - /api/v1/users
+          - /api/v1/drivers
+        strip_path: false
+
+  # Catalog Service
+  - name: catalog-service
+    url: http://catalog-service:3003
+    routes:
+      - name: catalog-routes
+        paths:
+          - /api/v1/routes
+          - /api/v1/categories
+          - /api/v1/stops
+          - /api/v1/schedules
+          - /api/v1/vehicles
+          - /api/v1/service-categories
+          - /api/v1/operating-zones
+          - /api/v1/ads
+        strip_path: false
+      # Fotos de vehículos y videos de publicidad (archivos estáticos, solo
+      # lectura): la app muestra la unidad al reservar y los videos del banner.
+      - name: catalog-vehicle-photos
+        paths:
+          - /uploads/vehicles
+          - /uploads/ads
+        methods: [GET, HEAD]
+        strip_path: false
+
+  # Booking Service
+  - name: booking-service
+    url: http://booking-service:3004
+    routes:
+      - name: booking-routes
+        paths:
+          - /api/v1/bookings
+          - /api/v1/trips
+        strip_path: false
+      # Driver work-plan endpoints served by booking-service (longer prefix wins over /api/v1/drivers)
+      - name: booking-driver-routes
+        paths:
+          - /api/v1/drivers/me/next-trip
+          - /api/v1/drivers/me/schedule
+          - /api/v1/drivers/me/route-offers
+          - /api/v1/drivers/me/route-applications
+        strip_path: false
+
+  # Matching Service
+  - name: matching-service
+    url: http://matching-service:3005
+    routes:
+      - name: matching-routes
+        paths:
+          - /api/v1/matching
+          - /api/v1/assignments
+        strip_path: false
+
+  # Pricing Service
+  - name: pricing-service
+    url: http://pricing-service:3006
+    routes:
+      - name: pricing-routes
+        paths:
+          - /api/v1/pricing
+          - /api/v1/quotes
+        strip_path: false
+
+  # Location Service
+  - name: location-service
+    url: http://location-service:3007
+    routes:
+      - name: location-routes
+        paths:
+          - /api/v1/locations
+        strip_path: false
+      - name: location-ws
+        paths:
+          - /ws/locations
+        strip_path: false
+        protocols:
+          - http
+          - https
+
+  # Notification Service
+  - name: notification-service
+    url: http://notification-service:3011
+    routes:
+      - name: notification-routes
+        paths:
+          - /api/v1/notifications
+          - /api/v1/chat
+        strip_path: false
+
+  # Payment Service
+  - name: payment-service
+    url: http://payment-service:3009
+    routes:
+      - name: payment-routes
+        paths:
+          - /api/v1/payments
+          - /api/v1/payouts
+        strip_path: false
+      # Driver earnings/payouts served by payment-service (longer prefix wins over /api/v1/drivers)
+      - name: payment-driver-routes
+        paths:
+          - /api/v1/drivers/me/earnings
+          - /api/v1/drivers/me/payouts
+          - /api/v1/drivers/me/tips
+        strip_path: false
+      - name: stripe-webhooks
+        paths:
+          - /api/v1/webhooks/stripe
+        strip_path: false
+
+  # Rating Service
+  - name: rating-service
+    url: http://rating-service:3010
+    routes:
+      - name: rating-routes
+        paths:
+          - /api/v1/ratings
+          - /api/v1/reports
+          - /api/v1/support
+        strip_path: false
+
+  # Dispatch Service (Phase 2 - Private Ride)
+  - name: dispatch-service
+    url: http://dispatch-service:3008
+    routes:
+      - name: dispatch-routes
+        paths:
+          - /api/v1/dispatch
+        strip_path: false
+      # Driver app polling (offers, ride under way): own limit, per user token
+      - name: dispatch-driver-poll
+        paths:
+          - /api/v1/dispatch/offers/me
+          - /api/v1/dispatch/trips/active
+        strip_path: false
+      - name: dispatch-ws
+        paths:
+          - /ws/dispatch
+        strip_path: false
+        protocols:
+          - http
+          - https
+
+  # Admin BFF
+  - name: admin-bff
+    url: http://admin-bff:3012
+    routes:
+      - name: admin-routes
+        paths:
+          - /api/v1/admin
+        strip_path: false
+
+plugins:
+  # Global CORS
+  - name: cors
+    config:
+      origins:
+        - http://localhost:5173
+        - http://localhost:3000
+        - https://admin.ruky.ec
+        - https://app.ruky.ec
+      methods:
+        - GET
+        - POST
+        - PUT
+        - PATCH
+        - DELETE
+        - OPTIONS
+      headers:
+        - Content-Type
+        - Authorization
+        - X-Request-ID
+      exposed_headers:
+        - X-Request-ID
+      credentials: true
+      max_age: 3600
+
+  # Global Request ID
+  - name: correlation-id
+    config:
+      header_name: X-Request-ID
+      generator: uuid#counter
+      echo_downstream: true
+
+  # Global Rate Limiting (default)
+  - name: rate-limiting
+    config:
+      minute: 60
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+      fault_tolerant: true
+      hide_client_headers: false
+
+  # Global Prometheus
+  - name: prometheus
+    config:
+      per_consumer: true
+      status_code_metrics: true
+      latency_metrics: true
+      bandwidth_metrics: true
+
+  # Auth routes - stricter rate limit for login/OTP
+  - name: rate-limiting
+    route: auth-routes
+    config:
+      minute: 10
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+
+  # Location ping - rate limit per driver (1 req/sec)
+  - name: rate-limiting
+    route: location-routes
+    config:
+      second: 1
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+
+  # Stripe webhooks - no auth required, higher limit
+  - name: rate-limiting
+    route: stripe-webhooks
+    config:
+      minute: 100
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+
+  # Driver polling of offers (every few seconds while online): per token,
+  # so drivers behind the same IP/NAT do not share the budget.
+  - name: rate-limiting
+    route: dispatch-driver-poll
+    config:
+      minute: 120
+      limit_by: header
+      header_name: Authorization
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+
+  # Dispatch quote - moderate rate limit
+  - name: rate-limiting
+    route: dispatch-routes
+    config:
+      minute: 30
+      policy: redis
+      redis_host: redis
+      redis_port: 6379
+
+consumers:
+  - username: ruky-mobile-app
+  - username: ruky-admin-web
+  - username: ruky-driver-app

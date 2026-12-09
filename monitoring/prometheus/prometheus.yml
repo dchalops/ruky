@@ -1,0 +1,90 @@
+# Prometheus configuration for Ruky ride-sharing platform
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+rule_files:
+  - "alert_rules.yml"
+
+scrape_configs:
+  # -------------------------------------------------------------------------
+  # Prometheus self-monitoring
+  # -------------------------------------------------------------------------
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          service: "prometheus"
+
+  # -------------------------------------------------------------------------
+  # Go microservices (native /metrics endpoints)
+  # -------------------------------------------------------------------------
+  - job_name: "booking-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["booking-service:3004"]
+        labels:
+          service: "booking-service"
+
+  - job_name: "matching-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["matching-service:3005"]
+        labels:
+          service: "matching-service"
+
+  - job_name: "pricing-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["pricing-service:3006"]
+        labels:
+          service: "pricing-service"
+
+  - job_name: "dispatch-service"
+    scrape_interval: 5s
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["dispatch-service:3008"]
+        labels:
+          service: "dispatch-service"
+
+  - job_name: "location-service"
+    scrape_interval: 5s          # high-frequency scraping for real-time GPS data
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["location-service:3007"]
+        labels:
+          service: "location-service"
+
+  # -------------------------------------------------------------------------
+  # Kong API Gateway (Prometheus plugin)
+  # -------------------------------------------------------------------------
+  - job_name: "kong"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["kong:8001"]
+        labels:
+          service: "kong"
+
+  # -------------------------------------------------------------------------
+  # Infrastructure exporters
+  # -------------------------------------------------------------------------
+  - job_name: "node-exporter"
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          service: "node-exporter"
+
+  - job_name: "postgres-exporter"
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels:
+          service: "postgres-exporter"
+
+  - job_name: "redis-exporter"
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+        labels:
+          service: "redis-exporter"

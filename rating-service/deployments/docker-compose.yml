@@ -1,0 +1,66 @@
+version: '3.9'
+
+services:
+  rating-db:
+    image: postgres:16-alpine
+    container_name: ruky-rating-db
+    environment:
+      POSTGRES_DB: rating_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - '5441:5432'
+    volumes:
+      - rating_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  rating-redis:
+    image: redis:7-alpine
+    container_name: ruky-rating-redis
+    ports:
+      - '6388:6379'
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  rating-rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: ruky-rating-rabbitmq
+    ports:
+      - '5681:5672'
+      - '15681:15672'
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_port_connectivity']
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  rating-service:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+    container_name: ruky-rating-service
+    ports:
+      - '3010:3010'
+    env_file:
+      - ../.env
+    depends_on:
+      rating-db:
+        condition: service_healthy
+      rating-redis:
+        condition: service_healthy
+      rating-rabbitmq:
+        condition: service_healthy
+
+volumes:
+  rating_pg_data:

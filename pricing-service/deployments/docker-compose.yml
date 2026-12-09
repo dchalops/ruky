@@ -1,0 +1,84 @@
+version: '3.9'
+
+services:
+  # ── PostgreSQL 16 (PostGIS) ─────────────────────────────────────
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: pricing-postgres
+    environment:
+      POSTGRES_USER: pricing_user
+      POSTGRES_PASSWORD: pricing_pass
+      POSTGRES_DB: pricing_db
+    ports:
+      - '5437:5432'
+    volumes:
+      - pricing_pgdata:/var/lib/postgresql/data
+      - ../../database/pricing-service/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U pricing_user -d pricing_db']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis 7 ───────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: pricing-redis
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    ports:
+      - '6384:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── RabbitMQ ──────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: pricing-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: pricing
+      RABBITMQ_DEFAULT_PASS: pricing_pass
+    ports:
+      - '5677:5672'
+      - '15677:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_running']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Pricing Service ────────────────────────────────────────────
+  pricing-service:
+    build:
+      context: ../
+      dockerfile: deployments/Dockerfile
+    container_name: pricing-service
+    ports:
+      - '3006:3006'
+    environment:
+      PORT: 3006
+      ENVIRONMENT: production
+      DATABASE_URL: postgres://pricing_user:pricing_pass@postgres:5432/pricing_db?sslmode=disable
+      DB_MAX_CONNS: 20
+      DB_MIN_CONNS: 5
+      REDIS_ADDR: redis:6379
+      RABBITMQ_URL: amqp://pricing:pricing_pass@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: pricing.events
+      JWT_ACCESS_SECRET: change-me-in-production
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      MAPBOX_ACCESS_TOKEN: change-me-in-production
+      PLATFORM_FEE_PCT: 0.20
+      QUOTE_EXPIRY_MINUTES: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pricing_pgdata:

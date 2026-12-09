@@ -1,0 +1,280 @@
+name: CD - Staging
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: cd-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  REGISTRY_PREFIX: ghcr.io/ruky-ec
+  K8S_NAMESPACE: ruky-staging
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build and push all service images
+  # ---------------------------------------------------------------------------
+  build-push:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth-service
+            context: auth-service
+            dockerfile: auth-service/Dockerfile
+          - service: user-service
+            context: user-service
+            dockerfile: user-service/Dockerfile
+          - service: catalog-service
+            context: catalog-service
+            dockerfile: catalog-service/Dockerfile
+          - service: booking-service
+            context: booking-service
+            dockerfile: booking-service/deployments/Dockerfile
+          - service: matching-service
+            context: matching-service
+            dockerfile: matching-service/deployments/Dockerfile
+          - service: pricing-service
+            context: pricing-service
+            dockerfile: pricing-service/deployments/Dockerfile
+          - service: location-service
+            context: location-service
+            dockerfile: location-service/deployments/Dockerfile
+          - service: notification-service
+            context: notification-service
+            dockerfile: notification-service/Dockerfile
+          - service: payment-service
+            context: payment-service
+            dockerfile: payment-service/deployments/Dockerfile
+          - service: rating-service
+            context: rating-service
+            dockerfile: rating-service/deployments/Dockerfile
+          - service: admin-bff
+            context: admin-bff
+            dockerfile: admin-bff/deployments/Dockerfile
+          - service: dispatch-service
+            context: dispatch-service
+            dockerfile: dispatch-service/deployments/Dockerfile
+          - service: admin-web
+            context: admin-web
+            dockerfile: admin-web/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY_PREFIX }}/${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=raw,value=staging
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
+  # 2. Deploy to staging Kubernetes cluster
+  # ---------------------------------------------------------------------------
+  deploy:
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ secrets.EKS_CLUSTER_NAME }} \
+            --region ${{ secrets.AWS_REGION }}
+
+      - name: Get short SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy all services
+        run: |
+          SERVICES=(
+            auth-service
+            user-service
+            catalog-service
+            booking-service
+            matching-service
+            pricing-service
+            location-service
+            notification-service
+            payment-service
+            rating-service
+            admin-bff
+            admin-web
+          )
+
+          TAG="sha-${{ steps.sha.outputs.short }}"
+          FAILED=()
+
+          for svc in "${SERVICES[@]}"; do
+            echo "--- Deploying $svc with tag $TAG ---"
+            kubectl set image deployment/${svc} \
+              ${svc}=${{ env.REGISTRY_PREFIX }}/${svc}:${TAG} \
+              -n ${{ env.K8S_NAMESPACE }} || {
+                echo "WARNING: Failed to set image for $svc"
+                FAILED+=("$svc")
+                continue
+              }
+          done
+
+          if [ ${#FAILED[@]} -gt 0 ]; then
+            echo "::error::Failed to set image for: ${FAILED[*]}"
+            exit 1
+          fi
+
+      - name: Wait for rollouts
+        run: |
+          SERVICES=(
+            auth-service
+            user-service
+            catalog-service
+            booking-service
+            matching-service
+            pricing-service
+            location-service
+            notification-service
+            payment-service
+            rating-service
+            admin-bff
+            admin-web
+          )
+
+          FAILED=()
+
+          for svc in "${SERVICES[@]}"; do
+            echo "--- Waiting for $svc rollout ---"
+            kubectl rollout status deployment/${svc} \
+              -n ${{ env.K8S_NAMESPACE }} \
+              --timeout=120s || {
+                echo "WARNING: Rollout timeout for $svc"
+                FAILED+=("$svc")
+              }
+          done
+
+          if [ ${#FAILED[@]} -gt 0 ]; then
+            echo "::error::Rollout failed for: ${FAILED[*]}"
+            exit 1
+          fi
+
+          echo "All deployments rolled out successfully."
+
+  # ---------------------------------------------------------------------------
+  # 3. Smoke tests against staging
+  # ---------------------------------------------------------------------------
+  smoke-tests:
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ secrets.EKS_CLUSTER_NAME }} \
+            --region ${{ secrets.AWS_REGION }}
+
+      - name: Wait for services to stabilize
+        run: sleep 30
+
+      - name: Run health checks
+        run: |
+          STAGING_URL="${{ secrets.STAGING_BASE_URL }}"
+
+          declare -A ENDPOINTS
+          ENDPOINTS=(
+            ["auth-service"]="/api/v1/health"
+            ["user-service"]="/health"
+            ["catalog-service"]="/api/v1/health"
+            ["booking-service"]="/health"
+            ["matching-service"]="/health"
+            ["pricing-service"]="/health"
+            ["location-service"]="/health"
+            ["payment-service"]="/api/v1/health"
+            ["rating-service"]="/api/v1/health"
+            ["notification-service"]="/api/v1/health"
+            ["admin-bff"]="/api/v1/health"
+          )
+
+          FAILED=()
+
+          for svc in "${!ENDPOINTS[@]}"; do
+            ENDPOINT="${ENDPOINTS[$svc]}"
+            echo -n "Checking $svc... "
+
+            # Use kubectl port-forward as fallback
+            STATUS=$(kubectl exec deploy/${svc} \
+              -n ${{ env.K8S_NAMESPACE }} \
+              -- wget -q -O /dev/null -S --spider "http://localhost${ENDPOINT}" 2>&1 \
+              | grep "HTTP/" | tail -1 | awk '{print $2}' || echo "000")
+
+            if [ "$STATUS" -ge 200 ] 2>/dev/null && [ "$STATUS" -lt 400 ] 2>/dev/null; then
+              echo "OK ($STATUS)"
+            else
+              echo "FAIL ($STATUS)"
+              FAILED+=("$svc")
+            fi
+          done
+
+          echo ""
+          if [ ${#FAILED[@]} -gt 0 ]; then
+            echo "::error::Health check failed for: ${FAILED[*]}"
+            exit 1
+          fi
+
+          echo "All smoke tests passed."
+
+      - name: Run E2E tests (optional)
+        if: false  # Enable when Playwright tests are ready
+        run: |
+          npx playwright install --with-deps chromium
+          STAGING_URL="${{ secrets.STAGING_BASE_URL }}" npx playwright test --project=staging

@@ -1,0 +1,303 @@
+generator client {
+  provider        = "prisma-client-js"
+  binaryTargets   = ["native", "linux-musl-openssl-3.0.x"]
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [postgis]
+}
+
+// ─── Enums ────────────────────────────────────────────────────
+
+enum RouteStatus {
+  ACTIVE
+  INACTIVE
+  DRAFT
+}
+
+enum VehicleStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+  /// Registered by the driver from the app; the panel activates it.
+  PENDING_REVIEW
+}
+
+enum DayOfWeek {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+}
+
+enum PricingRuleStatus {
+  ACTIVE
+  HISTORICAL
+  DRAFT
+}
+
+enum PricingMode {
+  SHARED // shared routes (per route / category / global default)
+  PRIVATE // on-demand private rides (per category)
+}
+
+// ─── Service Category ─────────────────────────────────────────
+
+model ServiceCategory {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String   @unique @db.VarChar(60)
+  description String?  @db.VarChar(300)
+  icon        String?  @db.VarChar(60)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  routes Route[]
+
+  @@map("service_categories")
+}
+
+// ─── Route ────────────────────────────────────────────────────
+
+model Route {
+  id                   String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                 String      @db.VarChar(120)
+  shortName            String?     @map("short_name") @db.VarChar(10)
+  description          String?     @db.VarChar(500)
+  originName           String      @map("origin_name") @db.VarChar(100)
+  destinationName      String      @map("destination_name") @db.VarChar(100)
+  distanceKm           Float?      @map("distance_km")
+  estimatedDurationMin Int?        @map("estimated_duration_min")
+  // Reference (display) fare per seat; the binding fare is quoted by pricing-service
+  pricePerSeat         Decimal?    @map("price_per_seat") @db.Decimal(10, 2)
+  // Minimum passengers for a trip to operate (checked 3 h before departure by
+  // booking-service). Null → booking-service default (TRIP_MIN_PASSENGERS_DEFAULT).
+  minPassengers        Int?        @map("min_passengers")
+  categoryId           String?     @map("category_id") @db.Uuid
+  status               RouteStatus @default(DRAFT)
+  createdAt            DateTime    @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt            DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  // polyline & waypoints stored via PostGIS raw — not in Prisma
+  // see: route_polylines table managed via raw SQL
+
+  category     ServiceCategory? @relation(fields: [categoryId], references: [id])
+  stops        Stop[]
+  schedules    Schedule[]
+  pricingRules PricingRule[]
+
+  @@index([status])
+  @@index([categoryId])
+  @@map("routes")
+}
+
+// ─── Stop ─────────────────────────────────────────────────────
+
+model Stop {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeId   String   @map("route_id") @db.Uuid
+  name      String   @db.VarChar(120)
+  sequence  Int
+  lat       Float
+  lng       Float
+  address   String?  @db.VarChar(300)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  route Route @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@unique([routeId, sequence])
+  @@index([routeId])
+  @@map("stops")
+}
+
+// ─── Schedule ─────────────────────────────────────────────────
+
+model Schedule {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeId       String    @map("route_id") @db.Uuid
+  dayOfWeek     DayOfWeek @map("day_of_week")
+  departureTime String    @map("departure_time") @db.VarChar(5) // HH:mm
+  arrivalTime   String    @map("arrival_time") @db.VarChar(5)
+  capacity      Int       @default(4)
+  active        Boolean   @default(true)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  route      Route               @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  exceptions ScheduleException[]
+
+  @@index([routeId, dayOfWeek])
+  @@map("schedules")
+}
+
+model ScheduleException {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scheduleId String   @map("schedule_id") @db.Uuid
+  date       DateTime @db.Date
+  reason     String?  @db.VarChar(200)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  schedule Schedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+
+  @@unique([scheduleId, date])
+  @@map("schedule_exceptions")
+}
+
+// ─── Vehicle ──────────────────────────────────────────────────
+
+model Vehicle {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  plate         String        @unique @db.VarChar(10)
+  brand         String        @db.VarChar(50)
+  model         String        @db.VarChar(50)
+  year          Int
+  color         String        @db.VarChar(30)
+  capacity      Int           @default(4)
+  categoryId    String?       @map("category_id") @db.Uuid
+  driverId      String?       @map("driver_id") @db.Uuid
+  status        VehicleStatus @default(ACTIVE)
+  photoUrl      String?       @map("photo_url") @db.VarChar(500)
+  soatExpiresAt DateTime?     @map("soat_expires_at") @db.Date
+  rtmExpiresAt  DateTime?     @map("rtm_expires_at") @db.Date
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt     DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  @@index([driverId])
+  @@index([status])
+  @@map("vehicles")
+}
+
+// ─── Pricing Rule (versionable) ──────────────────────────────
+
+model PricingRule {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ruleKey       String            @map("rule_key") @db.VarChar(80)
+  name          String            @db.VarChar(120)
+  description   String?           @db.VarChar(500)
+  baseFare      Decimal           @map("base_fare") @db.Decimal(10, 2)
+  perKmRate     Decimal           @map("per_km_rate") @db.Decimal(10, 4)
+  perMinuteRate Decimal           @map("per_minute_rate") @db.Decimal(10, 4)
+  minimumFare   Decimal           @map("minimum_fare") @db.Decimal(10, 2)
+  currency      String            @default("USD") @db.VarChar(3)
+  version       Int               @default(1)
+  status        PricingRuleStatus @default(ACTIVE)
+  validFrom     DateTime          @default(now()) @map("valid_from") @db.Timestamptz()
+  validTo       DateTime?         @map("valid_to") @db.Timestamptz()
+  categoryId    String?           @map("category_id") @db.Uuid
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz()
+
+  // Scope: SHARED rules resolve route → category → global (routeId/categoryId NULL).
+  mode              PricingMode @default(SHARED)
+  routeId           String?     @map("route_id") @db.Uuid
+  // Shared-route parameters (docs/06-algoritmos/04-pricing.md §6)
+  perStopFee        Decimal     @default(0) @map("per_stop_fee") @db.Decimal(10, 4)
+  holidayMultiplier Decimal     @default(1.30) @map("holiday_multiplier") @db.Decimal(4, 2)
+  // [{ start: "HH:mm", end: "HH:mm", multiplier: number }]; NULL = default peak windows, [] = no peak
+  peakHours         Json?       @map("peak_hours")
+  // Platform commission as a fraction (0.15 = 15%); NULL = system parameter platform_fee_percentage
+  platformPct       Decimal?    @map("platform_pct") @db.Decimal(5, 4)
+  // Shared formula: occupancy multiplier by expected passengers
+  // { "1": 2.0, "2": 1.5, "3": 1.2, "4": 1.0 } ("4" = 4 or more); NULL = defaults.
+  // Not used by routes with their own price_per_seat (flat fixed fare).
+  occupancyMultipliers Json?  @map("occupancy_multipliers")
+  // Private-ride parameters (docs/06-algoritmos/04-pricing.md §7)
+  categoryMultiplier Decimal  @default(1.00) @map("category_multiplier") @db.Decimal(4, 2)
+  // Night surcharge as a fraction of the fare (0.25 = 25%), 22:00–06:00 America/Guayaquil
+  nightSurchargePct  Decimal  @default(0) @map("night_surcharge_pct") @db.Decimal(5, 4)
+  // Flat fee (USD) when origin or destination is an airport (system parameter AIRPORT_ZONES)
+  airportFee         Decimal  @default(0) @map("airport_fee") @db.Decimal(10, 2)
+
+  route Route? @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleKey, version])
+  @@index([ruleKey, status])
+  @@index([categoryId])
+  @@index([mode, routeId, status])
+  @@map("pricing_rules")
+}
+
+// ─── Operating Zone ──────────────────────────────────────────
+
+model OperatingZone {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String   @db.VarChar(100)
+  description String?  @db.VarChar(300)
+  active      Boolean  @default(false)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  // geometry stored via PostGIS raw — geography(Polygon, 4326)
+  @@map("operating_zones")
+}
+
+// ─── Surge Zone ──────────────────────────────────────────────
+
+model SurgeZone {
+  id         String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String      @db.VarChar(100)
+  multiplier Decimal     @db.Decimal(4, 2)
+  startTime  String      @map("start_time") @db.VarChar(5) // HH:mm
+  endTime    String      @map("end_time") @db.VarChar(5)
+  daysOfWeek DayOfWeek[] @map("days_of_week")
+  active     Boolean     @default(true)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt  DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  // geometry stored via PostGIS raw — geography(Polygon, 4326)
+  @@map("surge_zones")
+}
+
+// ─── Holiday ─────────────────────────────────────────────────
+
+model Holiday {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(100)
+  date      DateTime @unique @db.Date
+  recurring Boolean  @default(false)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@map("holidays")
+}
+
+// ─── System Parameter ────────────────────────────────────────
+
+model SystemParameter {
+  key         String   @id @db.VarChar(100)
+  value       String   @db.VarChar(500)
+  description String?  @db.VarChar(300)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  @@map("system_parameters")
+}
+
+/// In-app advertising space sold to businesses (panel → Publicidad).
+/// placement: HOME_BANNER (passenger Inicio), TRIPS_BANNER (passenger Viajes),
+/// DRIVER_HOME (driver Inicio). audience is implied by the placement.
+model Ad {
+  id          String    @id @default(uuid()) @db.Uuid
+  title       String    @db.VarChar(120)
+  advertiser  String    @db.VarChar(120)
+  imageUrl    String    @map("image_url") @db.VarChar(500)
+  /// MP4 promo video (imageUrl is then its poster / thumbnail).
+  videoUrl    String?   @map("video_url") @db.VarChar(500)
+  linkUrl     String?   @map("link_url") @db.VarChar(500)
+  placement   String    @db.VarChar(30)
+  priority    Int       @default(0)
+  active      Boolean   @default(true)
+  startsAt    DateTime? @map("starts_at")
+  endsAt      DateTime? @map("ends_at")
+  impressions Int       @default(0)
+  clicks      Int       @default(0)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@index([placement, active])
+  @@map("ads")
+}

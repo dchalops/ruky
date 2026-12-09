@@ -1,0 +1,2060 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Payment Service API
+  version: 1.0.0
+  description: |
+    Servicio de pagos de la plataforma Ruky.
+    Gestión de cobros, reembolsos, ganancias de conductores, payouts masivos,
+    facturas electrónicas y webhooks de pasarelas (Stripe / MercadoPago).
+    NestJS/TypeScript — PostgreSQL 16.
+
+    La sección "Implemented endpoints" refleja el servicio actual. El resto de rutas
+    describe el diseño objetivo y en gran parte NO está implementado.
+    Roles: SERVICE = JWT de servicio ({sub:"<servicio>", role:"SERVICE"}) firmado con el secreto
+    compartido (admin-bff, dispatch-service). En endpoints de staff es solo lectura; los
+    endpoints que mueven dinero (charge, pre-authorize, capture, void) aceptan SOLO SERVICE.
+
+    Saga de pago de reservas compartidas (eventos, exchange booking.events → payment.events,
+    envelope {event_id, event_type, aggregate_type, aggregate_id, payload, timestamp, metadata}):
+    - booking.created {bookingId, userId, lockedFare, currency, paymentMethodId, routeId, driverId, ...}
+      → una transacción por reserva (idempotency key `booking:{bookingId}`):
+      CARD: cobro off-session de lockedFare → payment.succeeded | payment.failed;
+      CASH (paymentMethodId = ca540000-0000-4000-8000-000000000000): transacción
+      PENDING_COLLECTION, sin pasarela → payment.succeeded.
+      Método desconocido / ajeno → payment.failed (reason PAYMENT_METHOD_NOT_FOUND).
+      payload de payment.succeeded / payment.failed: {transactionId, bookingId, userId, amount,
+      currency, paymentMethod (CARD|CASH), paymentMethodId, status, reason (solo failed)}.
+    - booking.cancelled / booking.emergency_cancelled → tarjeta: reembolso de refundAmount;
+      efectivo: transacción CANCELLED; sin cobro aún: placeholder CANCELLED que bloquea un cobro tardío.
+    - booking.no_show → tarjeta: reembolso de (tarifa − penalidad) + ganancia NO_SHOW.
+    - booking.completed {bookingId, driverId, routeId, transactionId, ...} → ganancia TRIP del
+      conductor (split fee_configs, 20% por defecto); efectivo: transacción SUCCEEDED (cobrada) +
+      fila CASH_COLLECTED (−tarifa) → el saldo del conductor queda en −comisión (deuda con la plataforma).
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3009
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Transactions
+    description: Cobros y consulta de transacciones
+  - name: Refunds
+    description: Reembolsos totales o parciales
+  - name: DriverEarnings
+    description: Saldo y ganancias del conductor
+  - name: Payouts
+    description: Lotes de pago masivo a conductores
+  - name: Invoices
+    description: Facturas electrónicas y descarga de PDF
+  - name: Webhooks
+    description: Receptores de webhooks de pasarelas de pago
+  - name: PaymentMethods
+    description: Tarjetas guardadas (Stripe Checkout setup)
+  - name: Admin
+    description: Endpoints de staff consumidos por admin-bff
+  - name: FeeConfig
+    description: Configuración de comisiones plataforma / conductor
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ═══ Implemented endpoints (apps + admin-bff contract) ═══════════════
+  /api/v1/payments/methods:
+    get:
+      operationId: listMyPaymentMethods
+      tags: [PaymentMethods]
+      summary: Métodos de pago del pasajero (tarjetas + efectivo)
+      description: |
+        Tarjetas guardadas (sincronizadas con Stripe, con id interno UUID estable) seguidas de
+        CASH (id fijo ca540000-0000-4000-8000-000000000000, siempre presente). El `id` es el
+        valor que se envía como `paymentMethodId` a booking-service y `payment_method_id` a
+        dispatch-service. CASH es `isDefault` cuando no hay tarjeta predeterminada.
+        Sin cliente Stripe → solo CASH (no llama a la pasarela). Si Stripe no responde se
+        devuelven las tarjetas conocidas + CASH (ya no responde 503).
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/SavedPaymentMethod" } }
+  /api/v1/payments/methods/setup:
+    post:
+      operationId: createCardSetup
+      tags: [PaymentMethods]
+      summary: Crea Stripe Checkout (mode=setup → SetupIntent) para agregar una tarjeta
+      responses:
+        "201":
+          description: URL alojada por Stripe
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, sessionId]
+                properties:
+                  url: { type: string, format: uri }
+                  sessionId: { type: string }
+                  expiresAt: { type: string, format: date-time, nullable: true }
+        "503": { description: PAYMENT_GATEWAY_UNAVAILABLE }
+  /api/v1/payments/methods/{id}:
+    delete:
+      operationId: deletePaymentMethod
+      tags: [PaymentMethods]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Id interno (UUID). Por compatibilidad también acepta el id de Stripe (pm_...).
+          schema: { type: string, example: 0b8f7a52-3c1e-4c55-9f0e-2d7a1c9b4e10 }
+      responses:
+        "204": { description: Tarjeta desvinculada }
+        "400": { description: CASH_METHOD_NOT_EDITABLE (no se puede eliminar el efectivo) }
+        "404": { description: PAYMENT_METHOD_NOT_FOUND (no pertenece al usuario) }
+        "503": { description: PAYMENT_GATEWAY_UNAVAILABLE }
+  /api/v1/payments/methods/{id}/default:
+    patch:
+      operationId: setDefaultPaymentMethod
+      tags: [PaymentMethods]
+      parameters:
+        - { name: id, in: path, required: true, description: "Id interno (UUID) o pm_...", schema: { type: string } }
+      responses:
+        "200": { description: "{data: SavedPaymentMethod[]}" }
+        "400": { description: CASH_METHOD_NOT_EDITABLE }
+        "404": { description: PAYMENT_METHOD_NOT_FOUND }
+        "503": { description: PAYMENT_GATEWAY_UNAVAILABLE }
+  /api/v1/payments/{paymentId}/invoice:
+    get:
+      operationId: getPaymentInvoiceLink
+      tags: [Invoices]
+      summary: Enlace firmado (15 min) a la factura HTML de un pago completado
+      description: "Dueño del pago o ADMIN/SUPER_ADMIN/SUPPORT. Crea la factura si no existe (IVA 0% transporte)."
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url]
+                properties:
+                  url: { type: string, format: uri }
+                  invoiceId: { type: string, format: uuid }
+                  invoiceNumber: { type: string, example: RKY-20261117-55555555 }
+                  expiresAt: { type: string, format: date-time }
+        "403": { description: No es el dueño }
+        "404": { description: PAYMENT_NOT_FOUND }
+        "409": { description: PAYMENT_NOT_COMPLETED }
+  /api/v1/payments/invoices/{invoiceId}/document:
+    get:
+      operationId: getInvoiceDocument
+      tags: [Invoices]
+      summary: Documento HTML imprimible (público, requiere firma)
+      security: []
+      parameters:
+        - { name: invoiceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: exp, in: query, required: true, schema: { type: string } }
+        - { name: sig, in: query, required: true, schema: { type: string, pattern: "^[0-9a-f]{64}$" } }
+      responses:
+        "200": { description: text/html }
+        "403": { description: Enlace inválido o expirado }
+  /api/v1/payments/revenue:
+    get:
+      operationId: getRevenueSummary
+      tags: [Admin]
+      summary: Resumen de ingresos (contrato de admin-bff PaymentServiceClient)
+      description: "Roles ADMIN, SUPER_ADMIN, SERVICE (token propio de admin-bff)."
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: groupBy, in: query, schema: { type: string, enum: [day, week, month], default: day } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: number, description: "Ingreso neto (bruto - reembolsos)" }
+                  currency: { type: string, example: USD }
+                  period: { type: string, example: "2026-11-01/2026-11-17" }
+                  breakdown:
+                    type: array
+                    items:
+                      type: object
+                      properties: { label: { type: string }, amount: { type: number } }
+                  grossRevenue: { type: number }
+                  refunds: { type: number }
+                  transactions: { type: integer }
+  /api/v1/drivers/me/earnings:
+    get:
+      operationId: getMyDriverEarnings
+      tags: [DriverEarnings]
+      summary: Ganancias del conductor por día (America/Guayaquil) + saldo
+      description: "Rol DRIVER. Liquida ganancias con más de EARNINGS_HOLD_HOURS (pending → available) antes de responder."
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date }, description: "Default: to - 7 días" }
+        - { name: to, in: query, schema: { type: string, format: date }, description: "Default: hoy" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverEarningsSummary" }
+        "400": { description: Rango inválido (> 366 días o from > to) }
+  /api/v1/drivers/me/payouts:
+    get:
+      operationId: listMyPayouts
+      tags: [Payouts]
+      summary: Retiros del conductor (array)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/DriverPayout" } }
+    post:
+      operationId: requestMyPayout
+      tags: [Payouts]
+      summary: Solicitar retiro (retiene el monto del saldo disponible; se paga en el siguiente lote)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties: { amount: { type: number, minimum: 0.01 } }
+      responses:
+        "201":
+          description: Retiro solicitado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverPayout" }
+        "400": { description: PAYOUT_BELOW_MINIMUM (MIN_PAYOUT_AMOUNT, default 5) }
+        "409": { description: INSUFFICIENT_BALANCE }
+  /api/v1/admin/payments:
+    get:
+      operationId: adminListPayments
+      tags: [Admin]
+      summary: Listado de pagos para admin-web (roles ADMIN, SUPER_ADMIN, SERVICE)
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: status, in: query, schema: { type: string, enum: [PENDING, COMPLETED, REFUNDED, FAILED] } }
+        - { name: from, in: query, schema: { type: string }, description: "YYYY-MM-DD (local, inclusive) o ISO" }
+        - { name: to, in: query, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string }, description: "UUID exacto (pago/reserva/usuario/conductor) o parte de gatewayRef" }
+        - { name: userId, in: query, schema: { type: string, format: uuid } }
+        - { name: driverId, in: query, schema: { type: string, format: uuid } }
+        - { name: bookingId, in: query, schema: { type: string, format: uuid } }
+        - { name: type, in: query, schema: { type: string, enum: [CHARGE, PRE_AUTHORIZATION] } }
+        - { name: sortField, in: query, schema: { type: string, enum: [createdAt, amount, status] } }
+        - { name: sortDir, in: query, schema: { type: string, enum: [asc, desc] } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/AdminPayment" } }
+                  total: { type: integer }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  totalPages: { type: integer }
+  /api/v1/admin/payments/{paymentId}:
+    get:
+      operationId: adminGetPayment
+      tags: [Admin]
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayment" }
+  /api/v1/admin/payments/{paymentId}/refund:
+    post:
+      operationId: adminRefundPayment
+      tags: [Admin]
+      summary: Reembolso (roles ADMIN, SUPER_ADMIN; nunca SERVICE)
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: { type: number, description: "Default: monto restante" }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200": { description: "AdminPayment + refund {id, amount, status, gatewayRefundRef, createdAt}" }
+        "404": { description: Pago no encontrado }
+        "409": { description: "ALREADY_REFUNDED | PAYMENT_NOT_REFUNDABLE | REFUND_IN_PROGRESS" }
+        "502": { description: "REFUND_FAILED (pasarela rechazó; con clave dummy: 'Stripe no está configurado')" }
+  /api/v1/admin/reports/revenue:
+    get:
+      operationId: adminRevenueReport
+      tags: [Admin]
+      summary: Ingresos por periodo (roles ADMIN, SUPER_ADMIN, SERVICE)
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: groupBy, in: query, schema: { type: string, enum: [day, week, month] } }
+      responses:
+        "200":
+          description: "{data: RevenueRow[], from, to, groupBy, currency, timezone, totals}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/RevenueRow" } }
+                  from: { type: string }
+                  to: { type: string }
+                  groupBy: { type: string }
+                  currency: { type: string }
+                  timezone: { type: string }
+                  totals: { type: object }
+
+  # ═══ Design-target endpoints below (largely NOT implemented) ═════════
+  # ─── Transactions ──────────────────────────────────────────
+  /api/v1/payments/charge:
+    post:
+      operationId: chargeClient
+      tags: [Transactions]
+      x-internal: true
+      summary: Cobrar al cliente por una reserva
+      description: |
+        IMPLEMENTADO con rol SERVICE únicamente (403 para cualquier otro rol). Hoy ningún
+        servicio lo llama: las reservas se cobran por la saga de eventos (booking.created).
+        Lo mismo aplica a POST /api/v1/payments/pre-authorize, /{id}/capture y /{id}/void.
+        Endpoint interno invocado por booking-service para cobrar al cliente.
+        Crea una transacción contra la pasarela (Stripe/MercadoPago).
+        Reintentos con backoff exponencial: 30s, 120s, 300s (máx 3 reintentos).
+        Idempotente: si se repite con el mismo Idempotency-Key devuelve el resultado previo.
+        Errores de negocio: PAYMENT_METHOD_INVALID, INSUFFICIENT_FUNDS, GATEWAY_ERROR, CHARGE_ALREADY_EXISTS.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChargeRequest"
+            example:
+              booking_id: "b0000000-0000-4000-8000-000000000001"
+              user_id: "550e8400-e29b-41d4-a716-446655440000"
+              amount: "25.5000"
+              currency: "USD"
+              payment_method_id: "pm_1234567890abcdef"
+              description: "Viaje Quito → Ambato — 2026-05-10"
+              metadata:
+                route_name: "Quito → Ambato"
+                departure_date: "2026-05-10"
+      responses:
+        "200":
+          description: Cobro procesado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChargeResponse"
+              example:
+                transaction_id: "tx000000-0000-4000-8000-000000000001"
+                status: "COMPLETED"
+                gateway_ref: "pi_3PxQR4567abc"
+                amount: "25.5000"
+                currency: "USD"
+                processed_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "402":
+          description: Fondos insuficientes o método de pago inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                insufficient_funds:
+                  summary: Fondos insuficientes
+                  value:
+                    type: INSUFFICIENT_FUNDS
+                    title: Fondos insuficientes
+                    status: 402
+                    detail: "El método de pago no tiene fondos suficientes para el cobro de 25.5000 USD"
+                    instance: "/api/v1/payments/charge"
+                invalid_method:
+                  summary: Método de pago inválido
+                  value:
+                    type: PAYMENT_METHOD_INVALID
+                    title: Método de pago inválido
+                    status: 402
+                    detail: "El método de pago pm_1234567890abcdef no es válido o ha expirado"
+                    instance: "/api/v1/payments/charge"
+        "409":
+          description: Cobro ya existe (idempotente)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: CHARGE_ALREADY_EXISTS
+                title: Cobro duplicado
+                status: 409
+                detail: "Ya existe un cobro con la clave de idempotencia proporcionada"
+                instance: "/api/v1/payments/charge"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "502":
+          description: Error de pasarela de pago
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: GATEWAY_ERROR
+                title: Error de pasarela
+                status: 502
+                detail: "La pasarela de pago no pudo procesar la transacción. Se reintentará automáticamente"
+                instance: "/api/v1/payments/charge"
+
+  /api/v1/payments/transactions/{id}:
+    get:
+      operationId: getTransaction
+      tags: [Transactions]
+      summary: Obtener detalle de una transacción
+      description: |
+        Retorna los datos completos de una transacción por su ID.
+        Acceso: propietario de la transacción, ADMIN o SUPPORT.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Detalle de la transacción
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+              example:
+                id: "tx000000-0000-4000-8000-000000000001"
+                booking_id: "b0000000-0000-4000-8000-000000000001"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                driver_id: "d0000000-0000-4000-8000-000000000001"
+                type: "CHARGE"
+                amount: "25.5000"
+                currency: "USD"
+                gateway: "STRIPE"
+                gateway_ref: "pi_3PxQR4567abc"
+                status: "SUCCEEDED"
+                metadata:
+                  route_name: "Quito → Ambato"
+                  departure_date: "2026-05-10"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:00:05Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Transacción no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRANSACTION_NOT_FOUND
+                title: Transacción no encontrada
+                status: 404
+                detail: "No existe una transacción con el ID proporcionado"
+                instance: "/api/v1/payments/transactions/{id}"
+
+  /api/v1/payments/transactions/me:
+    get:
+      operationId: listMyTransactions
+      tags: [Transactions]
+      summary: Listar mis transacciones
+      description: |
+        Retorna las transacciones del usuario autenticado (CLIENT).
+        Paginación por cursor. Filtros por tipo, estado y rango de fechas.
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [CHARGE, REFUND, PAYOUT]
+          description: "Filtrar por tipo de transacción"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, SUCCEEDED, FAILED, REVERSED]
+          description: "Filtrar por estado"
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de transacciones
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionList"
+              example:
+                data:
+                  - id: "tx000000-0000-4000-8000-000000000001"
+                    booking_id: "b0000000-0000-4000-8000-000000000001"
+                    user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    type: "CHARGE"
+                    amount: "25.5000"
+                    currency: "USD"
+                    gateway: "STRIPE"
+                    gateway_ref: "pi_3PxQR4567abc"
+                    status: "SUCCEEDED"
+                    created_at: "2026-05-06T15:00:00Z"
+                    updated_at: "2026-05-06T15:00:05Z"
+                cursor: "eyJpZCI6InR4MDAwMDAwLTAwMDAifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ─── Refunds ───────────────────────────────────────────────
+  /api/v1/payments/refund:
+    post:
+      operationId: processRefund
+      tags: [Refunds]
+      x-internal: true
+      summary: Procesar reembolso
+      description: |
+        Endpoint interno invocado por booking-service al cancelar una reserva.
+        Permite reembolsos totales o parciales sobre la transacción original.
+        Idempotente: si se repite con el mismo Idempotency-Key devuelve el resultado previo.
+        Errores de negocio: TRANSACTION_NOT_FOUND, REFUND_EXCEEDS_AMOUNT, ALREADY_REFUNDED, GATEWAY_ERROR.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefundRequest"
+            example:
+              transaction_id: "tx000000-0000-4000-8000-000000000001"
+              amount: "25.5000"
+              reason: "Cancelación por el cliente dentro del plazo permitido"
+              initiated_by: "system:booking-service"
+      responses:
+        "200":
+          description: Reembolso procesado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefundResponse"
+              example:
+                refund_id: "rf000000-0000-4000-8000-000000000001"
+                status: "SUCCEEDED"
+                amount: "25.5000"
+                original_transaction_id: "tx000000-0000-4000-8000-000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Transacción original no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRANSACTION_NOT_FOUND
+                title: Transacción no encontrada
+                status: 404
+                detail: "No existe una transacción con el ID proporcionado"
+                instance: "/api/v1/payments/refund"
+        "409":
+          description: Ya se reembolsó la totalidad del monto
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ALREADY_REFUNDED
+                title: Ya reembolsado
+                status: 409
+                detail: "La transacción ya fue reembolsada en su totalidad"
+                instance: "/api/v1/payments/refund"
+        "422":
+          description: El monto de reembolso excede el cargo original
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REFUND_EXCEEDS_AMOUNT
+                title: Monto de reembolso excedido
+                status: 422
+                detail: "El monto de reembolso (30.0000 USD) excede el saldo reembolsable (25.5000 USD)"
+                instance: "/api/v1/payments/refund"
+        "502":
+          description: Error de pasarela de pago
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: GATEWAY_ERROR
+                title: Error de pasarela
+                status: 502
+                detail: "La pasarela de pago no pudo procesar el reembolso"
+                instance: "/api/v1/payments/refund"
+
+  /api/v1/payments/refunds/{id}:
+    get:
+      operationId: getRefund
+      tags: [Refunds]
+      summary: Obtener detalle de un reembolso
+      description: |
+        Retorna los datos completos de un reembolso por su ID.
+        Acceso: propietario de la transacción original, ADMIN o SUPPORT.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Detalle del reembolso
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refund"
+              example:
+                id: "rf000000-0000-4000-8000-000000000001"
+                transaction_id: "tx000000-0000-4000-8000-000000000001"
+                amount: "25.5000"
+                reason: "Cancelación por el cliente dentro del plazo permitido"
+                gateway_refund_ref: "re_3PxQR4567abc"
+                status: "SUCCEEDED"
+                created_at: "2026-05-06T16:00:00Z"
+                updated_at: "2026-05-06T16:00:03Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Reembolso no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRANSACTION_NOT_FOUND
+                title: Reembolso no encontrado
+                status: 404
+                detail: "No existe un reembolso con el ID proporcionado"
+                instance: "/api/v1/payments/refunds/{id}"
+
+  # ─── Driver Earnings ───────────────────────────────────────
+  /api/v1/payments/drivers/me/balance:
+    get:
+      operationId: getMyDriverBalance
+      tags: [DriverEarnings]
+      summary: Obtener mi saldo como conductor
+      description: |
+        Retorna el saldo actual del conductor autenticado.
+        Incluye saldo disponible, pendiente y total ganado históricamente.
+        Acceso: DRIVER.
+      responses:
+        "200":
+          description: Saldo del conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverBalance"
+              example:
+                available: "350.0000"
+                pending: "45.5000"
+                total_earned: "2480.0000"
+                currency: "USD"
+                last_payout_at: "2026-04-30T18:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Saldo de conductor no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_BALANCE_NOT_FOUND
+                title: Saldo no encontrado
+                status: 404
+                detail: "No se encontró registro de saldo para el conductor"
+                instance: "/api/v1/payments/drivers/me/balance"
+
+  /api/v1/payments/drivers/me/earnings:
+    get:
+      operationId: listMyDriverEarnings
+      tags: [DriverEarnings]
+      summary: Listar mi historial de ganancias
+      description: |
+        Retorna el historial de ganancias del conductor autenticado.
+        Detalla cada viaje con el desglose de tarifa, comisión y ganancia neta.
+        Acceso: DRIVER. Paginación por cursor.
+      parameters:
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Historial de ganancias paginado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverEarningsList"
+              example:
+                data:
+                  - booking_id: "b0000000-0000-4000-8000-000000000001"
+                    trip_date: "2026-05-06"
+                    fare_total: "25.5000"
+                    platform_fee: "5.1000"
+                    driver_earning: "20.4000"
+                    status: "SUCCEEDED"
+                cursor: "eyJpZCI6InR4MDAwMDAwLTAwMDAifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/payments/drivers/{id}/balance:
+    get:
+      operationId: getDriverBalance
+      tags: [DriverEarnings]
+      x-internal: true
+      summary: Obtener saldo de un conductor
+      description: |
+        Retorna el saldo de un conductor específico por su ID.
+        Acceso (implementado): ADMIN, SUPER_ADMIN, SUPPORT, SERVICE o el propio conductor
+        (sub = id); cualquier otro → 403. Igual para GET /api/v1/payouts/drivers/{driverId}.
+        GET /api/v1/payments/transactions/{id} y /bookings/{bookingId}/transactions: staff/SERVICE
+        o el pasajero dueño (los demás reciben 404 / lista filtrada).
+        Un saldo negativo es la comisión de viajes en efectivo que el conductor debe a la plataforma.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Saldo del conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverBalance"
+              example:
+                available: "350.0000"
+                pending: "45.5000"
+                total_earned: "2480.0000"
+                currency: "USD"
+                last_payout_at: "2026-04-30T18:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Saldo de conductor no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_BALANCE_NOT_FOUND
+                title: Saldo no encontrado
+                status: 404
+                detail: "No se encontró registro de saldo para el conductor"
+                instance: "/api/v1/payments/drivers/{id}/balance"
+
+  # ─── Payouts ───────────────────────────────────────────────
+  /api/v1/payments/payouts/batch:
+    post:
+      operationId: createPayoutBatch
+      tags: [Payouts]
+      summary: Crear lote de pagos a conductores
+      description: |
+        Crea un lote de payouts para conductores con saldo disponible > 0.
+        Si driver_ids está vacío, incluye a todos los conductores elegibles.
+        Acceso: ADMIN, SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PayoutBatchRequest"
+            example:
+              driver_ids: ["d0000000-0000-4000-8000-000000000001"]
+              payout_date: "2026-05-07"
+      responses:
+        "201":
+          description: Lote de pagos creado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayoutBatchResponse"
+              example:
+                batch_id: "pb000000-0000-4000-8000-000000000001"
+                status: "PENDING"
+                total_amount: "350.0000"
+                driver_count: 1
+                created_at: "2026-05-06T20:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /api/v1/payments/payouts/batches:
+    get:
+      operationId: listPayoutBatches
+      tags: [Payouts]
+      summary: Listar lotes de pagos
+      description: |
+        Retorna la lista de lotes de pago a conductores.
+        Acceso: ADMIN. Paginación por cursor.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, COMPLETED, FAILED]
+          description: "Filtrar por estado del lote"
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de lotes de pago
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayoutBatchList"
+              example:
+                data:
+                  - id: "pb000000-0000-4000-8000-000000000001"
+                    status: "COMPLETED"
+                    total_amount: "350.0000"
+                    total_drivers: 1
+                    processed_at: "2026-05-07T06:00:00Z"
+                    created_by: "a0000000-0000-4000-8000-000000000001"
+                    created_at: "2026-05-06T20:00:00Z"
+                    updated_at: "2026-05-07T06:00:00Z"
+                cursor: "eyJpZCI6InBiMDAwMDAwLTAwMDAifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/payments/payouts/batches/{id}:
+    get:
+      operationId: getPayoutBatch
+      tags: [Payouts]
+      summary: Obtener lote de pagos con payouts individuales
+      description: |
+        Retorna el detalle de un lote de pago incluyendo los payouts individuales.
+        Acceso: ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Detalle del lote con payouts individuales
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayoutBatchDetail"
+              example:
+                id: "pb000000-0000-4000-8000-000000000001"
+                status: "COMPLETED"
+                total_amount: "350.0000"
+                total_drivers: 1
+                processed_at: "2026-05-07T06:00:00Z"
+                created_by: "a0000000-0000-4000-8000-000000000001"
+                created_at: "2026-05-06T20:00:00Z"
+                updated_at: "2026-05-07T06:00:00Z"
+                payouts:
+                  - id: "po000000-0000-4000-8000-000000000001"
+                    driver_id: "d0000000-0000-4000-8000-000000000001"
+                    amount: "350.0000"
+                    currency: "USD"
+                    gateway: "STRIPE"
+                    gateway_ref: "po_3PxQR4567abc"
+                    status: "SUCCEEDED"
+                    created_at: "2026-05-06T20:00:00Z"
+                    processed_at: "2026-05-07T06:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Lote no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BATCH_NOT_FOUND
+                title: Lote no encontrado
+                status: 404
+                detail: "No existe un lote de pagos con el ID proporcionado"
+                instance: "/api/v1/payments/payouts/batches/{id}"
+
+  # ─── Invoices ──────────────────────────────────────────────
+  /api/v1/payments/invoices/me:
+    get:
+      operationId: listMyInvoices
+      tags: [Invoices]
+      summary: Listar mis facturas
+      description: |
+        Retorna las facturas del usuario autenticado (CLIENT o DRIVER).
+        Paginación por cursor.
+      parameters:
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de facturas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvoiceList"
+              example:
+                data:
+                  - id: "inv00000-0000-4000-8000-000000000001"
+                    transaction_id: "tx000000-0000-4000-8000-000000000001"
+                    user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    invoice_number: "RKY-2026-000001"
+                    subtotal: "22.7679"
+                    tax: "2.7321"
+                    total: "25.5000"
+                    currency: "USD"
+                    pdf_url: "https://cdn.ruky.ec/invoices/inv00000.pdf"
+                    created_at: "2026-05-06T15:05:00Z"
+                cursor: "eyJpZCI6ImludjAwMDAwLTAwMDAifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/payments/invoices/{id}:
+    get:
+      operationId: getInvoice
+      tags: [Invoices]
+      summary: Obtener detalle de una factura
+      description: |
+        Retorna los datos completos de una factura por su ID.
+        Acceso: propietario de la factura, ADMIN o SUPPORT.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Detalle de la factura
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Invoice"
+              example:
+                id: "inv00000-0000-4000-8000-000000000001"
+                transaction_id: "tx000000-0000-4000-8000-000000000001"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                invoice_number: "RKY-2026-000001"
+                subtotal: "22.7679"
+                tax: "2.7321"
+                total: "25.5000"
+                currency: "USD"
+                pdf_url: "https://cdn.ruky.ec/invoices/inv00000.pdf"
+                created_at: "2026-05-06T15:05:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Factura no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVOICE_NOT_FOUND
+                title: Factura no encontrada
+                status: 404
+                detail: "No existe una factura con el ID proporcionado"
+                instance: "/api/v1/payments/invoices/{id}"
+
+  /api/v1/payments/invoices/{id}/pdf:
+    get:
+      operationId: downloadInvoicePdf
+      tags: [Invoices]
+      summary: Descargar factura en PDF
+      description: |
+        Retorna el PDF de la factura para descarga directa.
+        Acceso: propietario de la factura, ADMIN o SUPPORT.
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: PDF de la factura
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Factura no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVOICE_NOT_FOUND
+                title: Factura no encontrada
+                status: 404
+                detail: "No existe una factura con el ID proporcionado"
+                instance: "/api/v1/payments/invoices/{id}/pdf"
+
+  # ─── Webhooks ──────────────────────────────────────────────
+  /api/v1/payments/webhooks/stripe:
+    post:
+      operationId: handleStripeWebhook
+      tags: [Webhooks]
+      security: []
+      summary: Receptor de webhooks de Stripe
+      description: |
+        Recibe y procesa eventos de Stripe.
+        Sin autenticación JWT — valida la firma del webhook (Stripe-Signature).
+        Eventos soportados: payment_intent.succeeded, payment_intent.payment_failed, charge.refunded.
+        Errores: WEBHOOK_SIGNATURE_INVALID.
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          description: "Firma del webhook generada por Stripe"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+      responses:
+        "200":
+          description: Webhook procesado correctamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookAck"
+              example:
+                received: true
+        "400":
+          description: Firma del webhook inválida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: WEBHOOK_SIGNATURE_INVALID
+                title: Firma inválida
+                status: 400
+                detail: "La firma del webhook de Stripe no pudo ser verificada"
+                instance: "/api/v1/payments/webhooks/stripe"
+
+  /api/v1/payments/webhooks/mercadopago:
+    post:
+      operationId: handleMercadoPagoWebhook
+      tags: [Webhooks]
+      security: []
+      summary: Receptor de webhooks de MercadoPago
+      description: |
+        Recibe y procesa eventos de MercadoPago.
+        Sin autenticación JWT — valida la firma del webhook.
+        Errores: WEBHOOK_SIGNATURE_INVALID.
+      parameters:
+        - name: X-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          description: "Firma del webhook generada por MercadoPago"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+      responses:
+        "200":
+          description: Webhook procesado correctamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookAck"
+              example:
+                received: true
+        "400":
+          description: Firma del webhook inválida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: WEBHOOK_SIGNATURE_INVALID
+                title: Firma inválida
+                status: 400
+                detail: "La firma del webhook de MercadoPago no pudo ser verificada"
+                instance: "/api/v1/payments/webhooks/mercadopago"
+
+  # ─── Fee Config ────────────────────────────────────────────
+  /api/v1/payments/fee-configs:
+    get:
+      operationId: listFeeConfigs
+      tags: [FeeConfig]
+      summary: Listar configuraciones de comisión
+      description: |
+        Retorna las configuraciones de comisión vigentes y pasadas.
+        Acceso: ADMIN, SUPER_ADMIN.
+      responses:
+        "200":
+          description: Lista de configuraciones de comisión
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeeConfigList"
+              example:
+                data:
+                  - id: "fc000000-0000-4000-8000-000000000001"
+                    category_id: null
+                    route_id: null
+                    platform_pct: "0.2000"
+                    driver_pct: "0.8000"
+                    valid_from: "2026-01-01T00:00:00Z"
+                    valid_to: null
+                    created_at: "2026-01-01T00:00:00Z"
+                  - id: "fc000000-0000-4000-8000-000000000002"
+                    category_id: "cat00000-0000-4000-8000-000000000002"
+                    route_id: null
+                    platform_pct: "0.2500"
+                    driver_pct: "0.7500"
+                    valid_from: "2026-01-01T00:00:00Z"
+                    valid_to: null
+                    created_at: "2026-01-01T00:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+    post:
+      operationId: createFeeConfig
+      tags: [FeeConfig]
+      summary: Crear configuración de comisión
+      description: |
+        Crea una nueva configuración de comisión plataforma/conductor.
+        CHECK: platform_pct + driver_pct = 1 (100%).
+        category_id y route_id nullable — null aplica como default global.
+        Acceso: SUPER_ADMIN.
+        Errores de negocio: FEE_CONFIG_INVALID (si la suma de porcentajes no es 1).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FeeConfigRequest"
+            example:
+              category_id: null
+              route_id: "rt000000-0000-4000-8000-000000000001"
+              platform_pct: "0.1500"
+              driver_pct: "0.8500"
+              valid_from: "2026-06-01T00:00:00Z"
+      responses:
+        "201":
+          description: Configuración de comisión creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeeConfig"
+              example:
+                id: "fc000000-0000-4000-8000-000000000003"
+                category_id: null
+                route_id: "rt000000-0000-4000-8000-000000000001"
+                platform_pct: "0.1500"
+                driver_pct: "0.8500"
+                valid_from: "2026-06-01T00:00:00Z"
+                valid_to: null
+                created_at: "2026-05-06T21:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: Suma de porcentajes inválida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: FEE_CONFIG_INVALID
+                title: Configuración de comisión inválida
+                status: 422
+                detail: "La suma de platform_pct (0.3000) + driver_pct (0.8000) debe ser igual a 1"
+                instance: "/api/v1/payments/fee-configs"
+
+  /api/v1/payments/fee-configs/{id}:
+    put:
+      operationId: updateFeeConfig
+      tags: [FeeConfig]
+      summary: Actualizar configuración de comisión
+      description: |
+        Actualiza una configuración de comisión existente.
+        CHECK: platform_pct + driver_pct = 1 (100%).
+        Acceso: SUPER_ADMIN.
+        Errores de negocio: FEE_CONFIG_INVALID (si la suma de porcentajes no es 1).
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FeeConfigRequest"
+            example:
+              category_id: null
+              route_id: "rt000000-0000-4000-8000-000000000001"
+              platform_pct: "0.2000"
+              driver_pct: "0.8000"
+              valid_from: "2026-06-01T00:00:00Z"
+      responses:
+        "200":
+          description: Configuración actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeeConfig"
+              example:
+                id: "fc000000-0000-4000-8000-000000000003"
+                category_id: null
+                route_id: "rt000000-0000-4000-8000-000000000001"
+                platform_pct: "0.2000"
+                driver_pct: "0.8000"
+                valid_from: "2026-06-01T00:00:00Z"
+                valid_to: null
+                created_at: "2026-05-06T21:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Configuración no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: FEE_CONFIG_INVALID
+                title: Configuración no encontrada
+                status: 404
+                detail: "No existe una configuración de comisión con el ID proporcionado"
+                instance: "/api/v1/payments/fee-configs/{id}"
+        "422":
+          description: Suma de porcentajes inválida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: FEE_CONFIG_INVALID
+                title: Configuración de comisión inválida
+                status: 422
+                detail: "La suma de platform_pct (0.3000) + driver_pct (0.8000) debe ser igual a 1"
+                instance: "/api/v1/payments/fee-configs/{id}"
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Parameters ─────────────────────────────────────────────
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "UUID del recurso"
+
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        maxLength: 100
+      description: "Clave de idempotencia para evitar operaciones duplicadas"
+
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+      description: "Cursor opaco para paginación"
+
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: "Cantidad máxima de resultados por página"
+
+    FromDate:
+      name: from_date
+      in: query
+      schema:
+        type: string
+        format: date-time
+      description: "Fecha de inicio del rango (inclusive)"
+
+    ToDate:
+      name: to_date
+      in: query
+      schema:
+        type: string
+        format: date-time
+      description: "Fecha de fin del rango (inclusive)"
+
+  # ─── Request Schemas ───────────────────────────────────────
+  schemas:
+    SavedPaymentMethod:
+      type: object
+      required: [id, type, brand, isDefault]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Id interno estable. CASH = ca540000-0000-4000-8000-000000000000.
+          example: 0b8f7a52-3c1e-4c55-9f0e-2d7a1c9b4e10
+        type: { type: string, enum: [CARD, CASH] }
+        brand: { type: string, example: visa, description: "cash para CASH" }
+        last4: { type: string, nullable: true, example: "4242" }
+        expiryMonth: { type: integer, nullable: true }
+        expiryYear: { type: integer, nullable: true }
+        isDefault: { type: boolean }
+    DriverEarningsSummary:
+      type: object
+      properties:
+        driverId: { type: string, format: uuid }
+        currency: { type: string }
+        periodStart: { type: string, format: date }
+        periodEnd: { type: string, format: date }
+        totalEarnings: { type: number }
+        totalTrips: { type: integer }
+        totalTips: { type: number }
+        dailyBreakdown:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              earnings: { type: number }
+              trips: { type: integer }
+              tips: { type: number }
+        balance:
+          type: object
+          properties:
+            available: { type: number }
+            pending: { type: number }
+            totalEarned: { type: number }
+            currency: { type: string }
+    DriverPayout:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        amount: { type: number }
+        currency: { type: string }
+        status: { type: string, enum: [REQUESTED, PROCESSING, COMPLETED, REJECTED] }
+        source: { type: string, enum: [DRIVER_REQUEST, BATCH] }
+        requestedAt: { type: string, format: date-time }
+        processedAt: { type: string, format: date-time, nullable: true }
+        bankAccount: { type: string, nullable: true }
+    AdminPayment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        bookingId: { type: string, format: uuid, nullable: true }
+        dispatchRequestId: { type: string, format: uuid, nullable: true }
+        userId: { type: string, format: uuid }
+        driverId: { type: string, format: uuid, nullable: true }
+        type: { type: string, enum: [CHARGE, PRE_AUTHORIZATION] }
+        amount: { type: number }
+        refundedAmount: { type: number }
+        currency: { type: string }
+        method: { type: string, enum: [CARD, CASH] }
+        status: { type: string, enum: [PENDING, COMPLETED, REFUNDED, FAILED] }
+        rawStatus: { type: string }
+        gateway: { type: string }
+        gatewayRef: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        refundedAt: { type: string, format: date-time, nullable: true }
+        refundReason: { type: string, nullable: true }
+    RevenueRow:
+      type: object
+      properties:
+        period: { type: string, format: date }
+        revenue: { type: number, description: "Neto = grossRevenue - refunds" }
+        grossRevenue: { type: number }
+        refunds: { type: number }
+        refundCount: { type: integer }
+        transactions: { type: integer }
+        trips: { type: integer, description: "bookings + privateRides pagados" }
+        bookings: { type: integer }
+        privateRides: { type: integer }
+        platformFee: { type: number }
+        driverEarnings: { type: number }
+    ChargeRequest:
+      type: object
+      required: [booking_id, user_id, amount, currency, payment_method_id]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+          description: "ID de la reserva (booking-service)"
+        user_id:
+          type: string
+          format: uuid
+          description: "ID del cliente a cobrar (auth-service)"
+        amount:
+          type: string
+          format: decimal
+          description: "Monto a cobrar — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+          description: "Moneda ISO 4217"
+          example: "USD"
+        payment_method_id:
+          type: string
+          description: "ID del método de pago del cliente en la pasarela"
+        description:
+          type: string
+          description: "Descripción del cobro"
+        metadata:
+          type: object
+          description: "Datos adicionales del viaje"
+          properties:
+            route_name:
+              type: string
+            departure_date:
+              type: string
+              format: date
+
+    RefundRequest:
+      type: object
+      required: [transaction_id, amount, reason, initiated_by]
+      properties:
+        transaction_id:
+          type: string
+          format: uuid
+          description: "ID de la transacción original a reembolsar"
+        amount:
+          type: string
+          format: decimal
+          description: "Monto a reembolsar (total o parcial) — NUMERIC(14,4)"
+        reason:
+          type: string
+          description: "Motivo del reembolso"
+        initiated_by:
+          type: string
+          description: "Identificador de quién inició el reembolso (user_id o system:service-name)"
+
+    PayoutBatchRequest:
+      type: object
+      required: [payout_date]
+      properties:
+        driver_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: "IDs de conductores a pagar. Si está vacío, incluye a todos los elegibles"
+        payout_date:
+          type: string
+          format: date
+          description: "Fecha programada para el pago"
+
+    FeeConfigRequest:
+      type: object
+      required: [platform_pct, driver_pct, valid_from]
+      properties:
+        category_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Categoría de servicio (catalog-service) — null = default global"
+        route_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Ruta específica (catalog-service) — null = aplica a todas"
+        platform_pct:
+          type: string
+          format: decimal
+          description: "Porcentaje para la plataforma — NUMERIC(5,4). Ej: 0.2000 = 20%"
+        driver_pct:
+          type: string
+          format: decimal
+          description: "Porcentaje para el conductor — NUMERIC(5,4). Ej: 0.8000 = 80%"
+        valid_from:
+          type: string
+          format: date-time
+          description: "Inicio de vigencia"
+
+    # ─── Response Schemas ──────────────────────────────────────
+    ChargeResponse:
+      type: object
+      required: [transaction_id, status, amount, currency, processed_at]
+      properties:
+        transaction_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [COMPLETED, PENDING, FAILED]
+          description: "Estado del cobro"
+        gateway_ref:
+          type: string
+          description: "Referencia de la pasarela"
+        amount:
+          type: string
+          format: decimal
+          description: "Monto cobrado — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+        processed_at:
+          type: string
+          format: date-time
+          description: "Fecha de procesamiento"
+
+    Transaction:
+      type: object
+      required: [id, user_id, type, amount, currency, gateway, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+          nullable: true
+        user_id:
+          type: string
+          format: uuid
+        driver_id:
+          type: string
+          format: uuid
+          nullable: true
+        type:
+          type: string
+          enum: [CHARGE, REFUND, PAYOUT]
+        amount:
+          type: string
+          format: decimal
+          description: "Monto — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+        gateway:
+          type: string
+          enum: [STRIPE, MERCADOPAGO, CULQI, NIUBIZ, MOCK]
+        gateway_ref:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, SUCCEEDED, FAILED, REVERSED]
+        metadata:
+          type: object
+          nullable: true
+          description: "Datos adicionales (JSONB)"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransactionList:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si hay más resultados"
+
+    RefundResponse:
+      type: object
+      required: [refund_id, status, amount, original_transaction_id]
+      properties:
+        refund_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, SUCCEEDED, FAILED]
+        amount:
+          type: string
+          format: decimal
+          description: "Monto reembolsado — NUMERIC(14,4)"
+        original_transaction_id:
+          type: string
+          format: uuid
+
+    Refund:
+      type: object
+      required: [id, transaction_id, amount, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        transaction_id:
+          type: string
+          format: uuid
+        amount:
+          type: string
+          format: decimal
+          description: "Monto reembolsado — NUMERIC(14,4)"
+        reason:
+          type: string
+          nullable: true
+        gateway_refund_ref:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [PENDING, SUCCEEDED, FAILED]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DriverBalance:
+      type: object
+      required: [available, pending, total_earned, currency]
+      properties:
+        available:
+          type: string
+          format: decimal
+          description: "Saldo disponible para retiro — NUMERIC(14,4)"
+        pending:
+          type: string
+          format: decimal
+          description: "Saldo pendiente de liquidación — NUMERIC(14,4)"
+        total_earned:
+          type: string
+          format: decimal
+          description: "Total histórico ganado — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+        last_payout_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Fecha del último payout"
+
+    DriverEarning:
+      type: object
+      required: [booking_id, trip_date, fare_total, platform_fee, driver_earning, status]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+        trip_date:
+          type: string
+          format: date
+        fare_total:
+          type: string
+          format: decimal
+          description: "Tarifa total del viaje — NUMERIC(14,4)"
+        platform_fee:
+          type: string
+          format: decimal
+          description: "Comisión de la plataforma — NUMERIC(14,4)"
+        driver_earning:
+          type: string
+          format: decimal
+          description: "Ganancia neta del conductor — NUMERIC(14,4)"
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, SUCCEEDED, FAILED, REVERSED]
+
+    DriverEarningsList:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/DriverEarning"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si hay más resultados"
+
+    PayoutBatchResponse:
+      type: object
+      required: [batch_id, status, total_amount, driver_count, created_at]
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, COMPLETED, FAILED]
+        total_amount:
+          type: string
+          format: decimal
+          description: "Monto total del lote — NUMERIC(14,4)"
+        driver_count:
+          type: integer
+          description: "Número de conductores incluidos en el lote"
+        created_at:
+          type: string
+          format: date-time
+
+    PayoutBatch:
+      type: object
+      required: [id, status, total_amount, total_drivers, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, COMPLETED, FAILED]
+        total_amount:
+          type: string
+          format: decimal
+          description: "Monto total del lote — NUMERIC(14,4)"
+        total_drivers:
+          type: integer
+          description: "Número de conductores en el lote"
+        processed_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_by:
+          type: string
+          format: uuid
+          nullable: true
+          description: "user_id del admin que creó el lote"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PayoutBatchList:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/PayoutBatch"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si hay más resultados"
+
+    Payout:
+      type: object
+      required: [id, driver_id, amount, currency, gateway, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        driver_id:
+          type: string
+          format: uuid
+        amount:
+          type: string
+          format: decimal
+          description: "Monto del pago — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+        gateway:
+          type: string
+          enum: [STRIPE, MERCADOPAGO, CULQI, NIUBIZ, MOCK]
+        gateway_ref:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, SUCCEEDED, FAILED]
+        created_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    PayoutBatchDetail:
+      allOf:
+        - $ref: "#/components/schemas/PayoutBatch"
+        - type: object
+          required: [payouts]
+          properties:
+            payouts:
+              type: array
+              items:
+                $ref: "#/components/schemas/Payout"
+
+    Invoice:
+      type: object
+      required: [id, transaction_id, user_id, invoice_number, subtotal, tax, total, currency, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        transaction_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        invoice_number:
+          type: string
+          description: "Número de factura secuencial (UNIQUE)"
+        subtotal:
+          type: string
+          format: decimal
+          description: "Subtotal sin impuestos — NUMERIC(14,4)"
+        tax:
+          type: string
+          format: decimal
+          description: "IVA u otro impuesto — NUMERIC(14,4)"
+        total:
+          type: string
+          format: decimal
+          description: "Total con impuestos — NUMERIC(14,4)"
+        currency:
+          type: string
+          maxLength: 3
+        pdf_url:
+          type: string
+          format: uri
+          nullable: true
+          description: "URL del PDF de la factura (S3)"
+        created_at:
+          type: string
+          format: date-time
+
+    InvoiceList:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Invoice"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si hay más resultados"
+
+    FeeConfig:
+      type: object
+      required: [id, platform_pct, driver_pct, valid_from, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        category_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Categoría de servicio — null = default global"
+        route_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Ruta específica — null = aplica a todas"
+        platform_pct:
+          type: string
+          format: decimal
+          description: "Porcentaje plataforma — NUMERIC(5,4)"
+        driver_pct:
+          type: string
+          format: decimal
+          description: "Porcentaje conductor — NUMERIC(5,4)"
+        valid_from:
+          type: string
+          format: date-time
+          description: "Inicio de vigencia"
+        valid_to:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Fin de vigencia (null = vigente)"
+        created_at:
+          type: string
+          format: date-time
+
+    FeeConfigList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/FeeConfig"
+
+    WebhookPayload:
+      type: object
+      description: "Body del webhook de la pasarela (estructura variable según pasarela)"
+      additionalProperties: true
+
+    WebhookAck:
+      type: object
+      required: [received]
+      properties:
+        received:
+          type: boolean
+          const: true
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: GATEWAY_ERROR, INSUFFICIENT_FUNDS)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/payments/..."
+            errors:
+              - field: amount
+                message: "Debe ser un número positivo"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/payments/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/payments/..."
+
+    UnprocessableEntity:
+      description: "422 — Entidad no procesable"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNPROCESSABLE_ENTITY
+            title: Datos no procesables
+            status: 422
+            detail: "Los datos son sintácticamente correctos pero semánticamente inválidos"
+            instance: "/api/v1/payments/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/payments/..."

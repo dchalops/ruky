@@ -1,0 +1,73 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ruky
+      POSTGRES_PASSWORD: ruky_dev_2025
+      POSTGRES_DB: notification_db
+    ports:
+      - '5440:5432'
+    volumes:
+      - notif_pg_data:/var/lib/postgresql/data
+      - ../database/notification-service/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ruky -d notification_db']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - '6386:6379'
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ruky
+      RABBITMQ_DEFAULT_PASS: ruky_dev_2025
+    ports:
+      - '5679:5672'
+      - '15679:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '3011:3011'
+    environment:
+      NODE_ENV: production
+      PORT: '3011'
+      DATABASE_URL: postgresql://ruky:ruky_dev_2025@postgres:5432/notification_db?schema=public
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://ruky:ruky_dev_2025@rabbitmq:5672
+      JWT_ACCESS_SECRET: change-me-access-secret-at-least-32
+      ADMIN_PHONE_NUMBER: '+593999999999'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  notif_pg_data:

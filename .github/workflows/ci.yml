@@ -1,0 +1,543 @@
+name: CI Pipeline
+
+on:
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Detect which services changed
+  # ---------------------------------------------------------------------------
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      auth-service: ${{ steps.filter.outputs.auth-service }}
+      user-service: ${{ steps.filter.outputs.user-service }}
+      catalog-service: ${{ steps.filter.outputs.catalog-service }}
+      booking-service: ${{ steps.filter.outputs.booking-service }}
+      matching-service: ${{ steps.filter.outputs.matching-service }}
+      pricing-service: ${{ steps.filter.outputs.pricing-service }}
+      location-service: ${{ steps.filter.outputs.location-service }}
+      notification-service: ${{ steps.filter.outputs.notification-service }}
+      payment-service: ${{ steps.filter.outputs.payment-service }}
+      rating-service: ${{ steps.filter.outputs.rating-service }}
+      admin-bff: ${{ steps.filter.outputs.admin-bff }}
+      admin-web: ${{ steps.filter.outputs.admin-web }}
+      dispatch-service: ${{ steps.filter.outputs.dispatch-service }}
+      go-changed: ${{ steps.aggregate.outputs.go-changed }}
+      node-changed: ${{ steps.aggregate.outputs.node-changed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            auth-service:
+              - 'auth-service/**'
+            user-service:
+              - 'user-service/**'
+            catalog-service:
+              - 'catalog-service/**'
+            booking-service:
+              - 'booking-service/**'
+            matching-service:
+              - 'matching-service/**'
+            pricing-service:
+              - 'pricing-service/**'
+            location-service:
+              - 'location-service/**'
+            notification-service:
+              - 'notification-service/**'
+            payment-service:
+              - 'payment-service/**'
+            rating-service:
+              - 'rating-service/**'
+            admin-bff:
+              - 'admin-bff/**'
+            admin-web:
+              - 'admin-web/**'
+            dispatch-service:
+              - 'dispatch-service/**'
+
+      - name: Aggregate change flags
+        id: aggregate
+        run: |
+          GO_CHANGED="false"
+          if [[ "${{ steps.filter.outputs.booking-service }}" == "true" || \
+                "${{ steps.filter.outputs.matching-service }}" == "true" || \
+                "${{ steps.filter.outputs.pricing-service }}" == "true" || \
+                "${{ steps.filter.outputs.location-service }}" == "true" || \
+                "${{ steps.filter.outputs.dispatch-service }}" == "true" ]]; then
+            GO_CHANGED="true"
+          fi
+          echo "go-changed=$GO_CHANGED" >> "$GITHUB_OUTPUT"
+
+          NODE_CHANGED="false"
+          if [[ "${{ steps.filter.outputs.auth-service }}" == "true" || \
+                "${{ steps.filter.outputs.user-service }}" == "true" || \
+                "${{ steps.filter.outputs.catalog-service }}" == "true" || \
+                "${{ steps.filter.outputs.notification-service }}" == "true" || \
+                "${{ steps.filter.outputs.payment-service }}" == "true" || \
+                "${{ steps.filter.outputs.rating-service }}" == "true" || \
+                "${{ steps.filter.outputs.admin-bff }}" == "true" || \
+                "${{ steps.filter.outputs.admin-web }}" == "true" ]]; then
+            NODE_CHANGED="true"
+          fi
+          echo "node-changed=$NODE_CHANGED" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 2. Lint Go services
+  # ---------------------------------------------------------------------------
+  lint-go:
+    needs: changes
+    if: needs.changes.outputs.go-changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [booking-service, matching-service, pricing-service, location-service, dispatch-service]
+        exclude:
+          - service: ${{ needs.changes.outputs.booking-service != 'true' && 'booking-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.matching-service != 'true' && 'matching-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.pricing-service != 'true' && 'pricing-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.location-service != 'true' && 'location-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.dispatch-service != 'true' && 'dispatch-service' || 'SKIP_NONE' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ matrix.service }}-${{ hashFiles(format('{0}/go.sum', matrix.service)) }}
+          restore-keys: |
+            go-${{ matrix.service }}-
+
+      - name: Download dependencies
+        working-directory: ${{ matrix.service }}
+        run: go mod download
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v4
+        with:
+          version: latest
+          working-directory: ${{ matrix.service }}
+          args: --timeout=5m
+
+  # ---------------------------------------------------------------------------
+  # 3. Lint Node services
+  # ---------------------------------------------------------------------------
+  lint-node:
+    needs: changes
+    if: needs.changes.outputs.node-changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - user-service
+          - catalog-service
+          - notification-service
+          - payment-service
+          - rating-service
+          - admin-bff
+          - admin-web
+        exclude:
+          - service: ${{ needs.changes.outputs.auth-service != 'true' && 'auth-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.user-service != 'true' && 'user-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.catalog-service != 'true' && 'catalog-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.notification-service != 'true' && 'notification-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.payment-service != 'true' && 'payment-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.rating-service != 'true' && 'rating-service' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.admin-bff != 'true' && 'admin-bff' || 'SKIP_NONE' }}
+          - service: ${{ needs.changes.outputs.admin-web != 'true' && 'admin-web' || 'SKIP_NONE' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ${{ matrix.service }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.service }}
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: ${{ matrix.service }}
+        run: npx eslint src/ --ext .ts,.tsx
+
+      - name: Type check
+        working-directory: ${{ matrix.service }}
+        run: npx tsc --noEmit
+
+  # ---------------------------------------------------------------------------
+  # 4. Test Go services
+  # ---------------------------------------------------------------------------
+  test-go:
+    needs: lint-go
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [booking-service, matching-service, pricing-service, location-service, dispatch-service]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ruky
+          POSTGRES_PASSWORD: ruky_test
+          POSTGRES_DB: ${{ matrix.service == 'booking-service' && 'booking_db' || matrix.service == 'matching-service' && 'matching_db' || matrix.service == 'pricing-service' && 'pricing_db' || matrix.service == 'dispatch-service' && 'dispatch_db' || 'location_db' }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ruky"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: ruky
+          RABBITMQ_DEFAULT_PASS: ruky_test
+        ports:
+          - 5672:5672
+          - 15672:15672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ matrix.service }}-${{ hashFiles(format('{0}/go.sum', matrix.service)) }}
+          restore-keys: |
+            go-${{ matrix.service }}-
+
+      - name: Download dependencies
+        working-directory: ${{ matrix.service }}
+        run: go mod download
+
+      - name: Run migrations
+        working-directory: ${{ matrix.service }}
+        env:
+          DATABASE_URL: postgres://ruky:ruky_test@localhost:5432/${{ matrix.service == 'booking-service' && 'booking_db' || matrix.service == 'matching-service' && 'matching_db' || matrix.service == 'pricing-service' && 'pricing_db' || matrix.service == 'dispatch-service' && 'dispatch_db' || 'location_db' }}?sslmode=disable
+        run: |
+          if [ -d "migrations" ]; then
+            go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+            migrate -path migrations -database "$DATABASE_URL" up || true
+          fi
+
+      - name: Run tests
+        working-directory: ${{ matrix.service }}
+        env:
+          DATABASE_URL: postgres://ruky:ruky_test@localhost:5432/${{ matrix.service == 'booking-service' && 'booking_db' || matrix.service == 'matching-service' && 'matching_db' || matrix.service == 'pricing-service' && 'pricing_db' || matrix.service == 'dispatch-service' && 'dispatch_db' || 'location_db' }}?sslmode=disable
+          REDIS_URL: redis://localhost:6379
+          RABBITMQ_URL: amqp://ruky:ruky_test@localhost:5672/
+        run: go test ./... -v -race -coverprofile=coverage.out
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-${{ matrix.service }}
+          path: ${{ matrix.service }}/coverage.out
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Test NestJS services
+  # ---------------------------------------------------------------------------
+  test-node:
+    needs: lint-node
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - user-service
+          - catalog-service
+          - notification-service
+          - payment-service
+          - rating-service
+          - admin-bff
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ruky
+          POSTGRES_PASSWORD: ruky_test
+          POSTGRES_DB: test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ruky"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ${{ matrix.service }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.service }}
+        run: npm ci
+
+      - name: Generate Prisma client and run migrations
+        working-directory: ${{ matrix.service }}
+        env:
+          DATABASE_URL: postgres://ruky:ruky_test@localhost:5432/test_db?sslmode=disable
+        run: |
+          if [ -d "prisma" ]; then
+            npx prisma generate
+            npx prisma migrate deploy
+          fi
+
+      - name: Run tests
+        working-directory: ${{ matrix.service }}
+        env:
+          DATABASE_URL: postgres://ruky:ruky_test@localhost:5432/test_db?sslmode=disable
+          REDIS_URL: redis://localhost:6379
+          NODE_ENV: test
+        run: npm test -- --coverage
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-${{ matrix.service }}
+          path: ${{ matrix.service }}/coverage/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 6. Test admin-web (React/Vitest)
+  # ---------------------------------------------------------------------------
+  test-admin-web:
+    needs: lint-node
+    if: needs.changes.outputs.admin-web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: admin-web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: admin-web
+        run: npm ci
+
+      - name: Run tests
+        working-directory: admin-web
+        run: npx vitest run --coverage
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-admin-web
+          path: admin-web/coverage/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 7. Build Docker images (no push)
+  # ---------------------------------------------------------------------------
+  build:
+    needs: [test-go, test-node, test-admin-web]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth-service
+            context: auth-service
+            dockerfile: auth-service/Dockerfile
+          - service: user-service
+            context: user-service
+            dockerfile: user-service/Dockerfile
+          - service: catalog-service
+            context: catalog-service
+            dockerfile: catalog-service/Dockerfile
+          - service: booking-service
+            context: booking-service
+            dockerfile: booking-service/deployments/Dockerfile
+          - service: matching-service
+            context: matching-service
+            dockerfile: matching-service/deployments/Dockerfile
+          - service: pricing-service
+            context: pricing-service
+            dockerfile: pricing-service/deployments/Dockerfile
+          - service: location-service
+            context: location-service
+            dockerfile: location-service/deployments/Dockerfile
+          - service: notification-service
+            context: notification-service
+            dockerfile: notification-service/Dockerfile
+          - service: payment-service
+            context: payment-service
+            dockerfile: payment-service/deployments/Dockerfile
+          - service: rating-service
+            context: rating-service
+            dockerfile: rating-service/deployments/Dockerfile
+          - service: admin-bff
+            context: admin-bff
+            dockerfile: admin-bff/deployments/Dockerfile
+          - service: dispatch-service
+            context: dispatch-service
+            dockerfile: dispatch-service/deployments/Dockerfile
+          - service: admin-web
+            context: admin-web
+            dockerfile: admin-web/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: ghcr.io/ruky-ec/${{ matrix.service }}:ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
+  # 8. PR summary comment
+  # ---------------------------------------------------------------------------
+  summary:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create PR summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: jobs } = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+            });
+
+            const icon = (conclusion) => {
+              if (conclusion === 'success') return ':white_check_mark:';
+              if (conclusion === 'failure') return ':x:';
+              if (conclusion === 'skipped') return ':fast_forward:';
+              if (conclusion === 'cancelled') return ':stop_sign:';
+              return ':grey_question:';
+            };
+
+            const relevantJobs = jobs.jobs.filter(j => j.name !== 'summary' && j.name !== 'changes');
+            const passed = relevantJobs.filter(j => j.conclusion === 'success').length;
+            const failed = relevantJobs.filter(j => j.conclusion === 'failure').length;
+            const skipped = relevantJobs.filter(j => j.conclusion === 'skipped').length;
+
+            let body = `## CI Pipeline Summary\n\n`;
+            body += `| Result | Count |\n|--------|-------|\n`;
+            body += `| :white_check_mark: Passed | ${passed} |\n`;
+            body += `| :x: Failed | ${failed} |\n`;
+            body += `| :fast_forward: Skipped | ${skipped} |\n\n`;
+
+            body += `### Job Details\n\n`;
+            body += `| Job | Status | Duration |\n|-----|--------|----------|\n`;
+
+            for (const job of relevantJobs) {
+              const start = new Date(job.started_at);
+              const end = new Date(job.completed_at);
+              const duration = job.completed_at
+                ? `${Math.round((end - start) / 1000)}s`
+                : 'N/A';
+              body += `| ${job.name} | ${icon(job.conclusion)} ${job.conclusion || 'pending'} | ${duration} |\n`;
+            }
+
+            body += `\n---\n_Workflow run: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})_`;
+
+            if (context.payload.pull_request) {
+              const comments = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+              });
+
+              const botComment = comments.data.find(c =>
+                c.user.type === 'Bot' && c.body.includes('CI Pipeline Summary')
+              );
+
+              if (botComment) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: botComment.id,
+                  body: body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.payload.pull_request.number,
+                  body: body,
+                });
+              }
+            }

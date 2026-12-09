@@ -1,0 +1,107 @@
+version: '3.9'
+
+services:
+  # ── PostgreSQL 16 + PostGIS ───────────────────────────────────────
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: catalog-postgres
+    environment:
+      POSTGRES_USER: catalog_user
+      POSTGRES_PASSWORD: catalog_pass
+      POSTGRES_DB: catalog_db
+    ports:
+      - '5434:5432'
+    volumes:
+      - catalog_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U catalog_user -d catalog_db']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis 7 ───────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: catalog-redis
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    ports:
+      - '6381:6379'
+    volumes:
+      - catalog_redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── RabbitMQ ──────────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: catalog-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: catalog
+      RABBITMQ_DEFAULT_PASS: catalog_pass
+    ports:
+      - '5674:5672'
+      - '15674:15672'
+    volumes:
+      - catalog_rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_running']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Catalog Service ───────────────────────────────────────────────
+  catalog-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: catalog-service
+    ports:
+      - '3003:3003'
+    environment:
+      NODE_ENV: production
+      PORT: 3003
+
+      # PostgreSQL + PostGIS
+      DATABASE_URL: postgresql://catalog_user:catalog_pass@postgres:5432/catalog_db?schema=public
+      POSTGIS_HOST: postgres
+      POSTGIS_PORT: 5432
+      POSTGIS_DATABASE: catalog_db
+      POSTGIS_USER: catalog_user
+      POSTGIS_PASSWORD: catalog_pass
+
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+
+      # RabbitMQ
+      RABBITMQ_URL: amqp://catalog:catalog_pass@rabbitmq:5672
+
+      # Cache TTLs (seconds)
+      CACHE_ROUTES_LIST_TTL: 60
+      CACHE_ROUTE_DETAIL_TTL: 300
+      CACHE_STOPS_TTL: 600
+      CACHE_CATEGORIES_TTL: 3600
+      CACHE_ZONES_TTL: 600
+      CACHE_SCHEDULES_TTL: 300
+
+      # JWT (shared secret with auth-service)
+      JWT_ACCESS_SECRET: change-me-in-production
+
+      # RabbitMQ Exchange
+      RABBITMQ_EXCHANGE: catalog.events
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  catalog_pgdata:
+  catalog_redis_data:
+  catalog_rabbitmq_data:

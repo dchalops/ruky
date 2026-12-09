@@ -1,0 +1,84 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ruky
+      POSTGRES_PASSWORD: ruky_dev_2025
+      POSTGRES_DB: ruky_auth
+    ports:
+      - '5432:5432'
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ruky -d ruky_auth']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ruky
+      RABBITMQ_DEFAULT_PASS: ruky_dev_2025
+    ports:
+      - '5672:5672'
+      - '15672:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      DATABASE_URL: postgresql://ruky:ruky_dev_2025@postgres:5432/ruky_auth?schema=public
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://ruky:ruky_dev_2025@rabbitmq:5672
+      JWT_ACCESS_SECRET: change-me-access-secret-at-least-32
+      JWT_REFRESH_SECRET: change-me-refresh-secret-at-least-32
+      JWT_ACCESS_TTL_MINUTES: '15'
+      JWT_REFRESH_TTL_DAYS: '30'
+      BCRYPT_ROUNDS: '12'
+      OTP_TTL_MINUTES: '5'
+      OTP_MAX_ATTEMPTS: '5'
+      OTP_MAX_REQUESTS_WINDOW: '3'
+      OTP_RATE_LIMIT_WINDOW_MINUTES: '10'
+      LOGIN_MAX_ATTEMPTS: '5'
+      LOGIN_LOCK_MINUTES: '15'
+      TWILIO_ACCOUNT_SID: ''
+      TWILIO_AUTH_TOKEN: ''
+      TWILIO_PHONE_NUMBER: ''
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  pg_data:

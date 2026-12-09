@@ -1,0 +1,167 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  CLIENT
+  DRIVER
+  ADMIN
+  SUPER_ADMIN
+  SUPPORT
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum OtpPurpose {
+  REGISTRATION
+  LOGIN
+  PASSWORD_RESET
+}
+
+model User {
+  id        String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phone     String     @unique @db.VarChar(20)
+  email     String?    @unique @db.VarChar(255)
+  firstName String     @map("first_name") @db.VarChar(100)
+  lastName  String     @map("last_name") @db.VarChar(100)
+  role      UserRole   @default(CLIENT)
+  status    UserStatus @default(PENDING_VERIFICATION)
+  language  String     @default("es") @db.VarChar(5)
+  avatarUrl String?    @map("avatar_url") @db.VarChar(500)
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  /// Set from user-service `user.deletion_requested`, cleared on `user.deletion_cancelled`.
+  deletionRequestedAt DateTime? @map("deletion_requested_at") @db.Timestamptz()
+  /// Set when user-service `user.anonymized` was applied (identity wiped).
+  anonymizedAt        DateTime? @map("anonymized_at") @db.Timestamptz()
+
+  passwordHash          String?              @map("password_hash") @db.VarChar(255)
+  refreshTokenFamilies  RefreshTokenFamily[]
+  otpCodes              OtpCode[]
+  loginAttempts         LoginAttempt[]
+  twoFactorSecret       TwoFactorSecret?
+  faceTemplate          FaceTemplate?
+
+  @@map("users")
+}
+
+model RefreshTokenFamily {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  /// Role the session was issued for (passenger app CLIENT, driver app DRIVER); null = account role.
+  role      String?  @db.VarChar(20)
+  revoked   Boolean  @default(false)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+
+  @@index([userId])
+  @@map("refresh_token_families")
+}
+
+model RefreshToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  familyId  String   @map("family_id") @db.Uuid
+  tokenHash String   @unique @map("token_hash") @db.VarChar(64)
+  used      Boolean  @default(false)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz()
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  family RefreshTokenFamily @relation(fields: [familyId], references: [id], onDelete: Cascade)
+
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model OtpCode {
+  id        String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String     @map("user_id") @db.Uuid
+  codeHash  String     @map("code_hash") @db.VarChar(64)
+  purpose   OtpPurpose
+  attempts  Int        @default(0)
+  verified  Boolean    @default(false)
+  expiresAt DateTime   @map("expires_at") @db.Timestamptz()
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, createdAt])
+  @@map("otp_codes")
+}
+
+model LoginAttempt {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String?  @map("user_id") @db.Uuid
+  ip        String   @db.VarChar(45)
+  userAgent String   @map("user_agent") @db.VarChar(500)
+  success   Boolean
+  reason    String?  @db.VarChar(100)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([ip, createdAt])
+  @@map("login_attempts")
+}
+
+model TwoFactorSecret {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId          String   @unique @map("user_id") @db.Uuid
+  encryptedSecret String   @map("encrypted_secret") @db.VarChar(500)
+  iv              String   @db.VarChar(32)
+  authTag         String   @map("auth_tag") @db.VarChar(32)
+  enabled         Boolean  @default(false)
+  backupCodes     String[] @map("backup_codes") @db.VarChar(64)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("two_factor_secrets")
+}
+
+model PasswordResetToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email     String   @db.VarChar(255)
+  tokenHash String   @unique @map("token_hash") @db.VarChar(64)
+  used      Boolean  @default(false)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz()
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([email])
+  @@map("password_reset_tokens")
+}
+
+/// Face login (replaces SMS OTP for passengers and drivers). One template per
+/// user: the embedding of the frontal frame captured when the face was
+/// enrolled, plus that frame so staff can compare it with the ID card (KYC).
+/// Deleted on reset (panel) and on anonymization.
+model FaceTemplate {
+  userId         String    @id @map("user_id") @db.Uuid
+  /// Float32 little-endian embedding (faceres, 1024 values).
+  embedding      Bytes
+  modelVersion   String    @map("model_version") @db.VarChar(40)
+  /// Enrollment frame (JPEG) shown to staff in the panel.
+  photo          Bytes
+  enrolledAt     DateTime  @default(now()) @map("enrolled_at") @db.Timestamptz()
+  lastVerifiedAt DateTime? @map("last_verified_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("face_templates")
+}

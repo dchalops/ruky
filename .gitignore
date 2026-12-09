@@ -1,0 +1,49 @@
+
+# Secretos de producción
+deploy/oracle/.env.prod
+
+# Secretos locales
+.env
+
+# APKs de prueba compilados
+apks/
+/json/
+
+# APK publicadas para la actualización dentro de las apps (scripts/publish-apks.sh)
+deploy/oracle/ruky-web/descargas/*.apk
+
+# Claves del servidor (cuenta de servicio de Firebase, etc.): nunca al repositorio
+deploy/oracle/secrets/
+
+# Dependencias y compilados
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+**/android/.gradle/
+**/android/local.properties
+**/ios/Pods/
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/flutter_export_environment.sh
+**/ios/Flutter/ephemeral/
+*.log
+.DS_Store
+
+# Cualquier .env (los .env.example sí se versionan)
+.env.*
+!.env.example
+**/.env
+!.env.prod.example
+
+# Videos promocionales (no se necesitan para compilar)
+promos/
+
+# Paquetes de despliegue y configuración de Firebase de las apps
+*.tar.gz
+*.tgz
+**/google-services.json
+**/GoogleService-Info.plist

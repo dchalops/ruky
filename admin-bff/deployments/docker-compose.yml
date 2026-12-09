@@ -1,0 +1,32 @@
+version: '3.9'
+
+services:
+  admin-redis:
+    image: redis:7-alpine
+    container_name: ruky-admin-redis
+    ports:
+      - '6389:6379'
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  admin-bff:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+    container_name: ruky-admin-bff
+    ports:
+      - '3012:3012'
+    env_file:
+      - ../.env
+    volumes:
+      - admin_exports:/app/exports
+    depends_on:
+      admin-redis:
+        condition: service_healthy
+
+volumes:
+  admin_exports:

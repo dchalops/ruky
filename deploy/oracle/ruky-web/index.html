@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ruky · Movilidad urbana en Quito</title>
+<meta name="description" content="Ruky es la app de movilidad de Quito: rutas compartidas con asiento reservado y carreras privadas al instante o programadas. Para pasajeros, conductores y empresas.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{--ink:#14211b;--soft:#4a5a52;--paper:#f6f3ec;--card:#fffdf8;--green:#15803d;--deep:#0f5a2c;--sun:#f2b632;--line:#e2ddd1}
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--paper);line-height:1.6;font-size:17px}
+  a{color:inherit}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+  h1,h2,h3{font-family:Fraunces,Georgia,serif;font-weight:700;line-height:1.15;letter-spacing:-.01em}
+  .kicker{font-size:13px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--green)}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:12px 22px;border-radius:999px;font-weight:600;font-size:15px;text-decoration:none;border:0;cursor:pointer;transition:transform .15s,background .15s}
+  .btn:hover{transform:translateY(-1px)}
+  .btn-main{background:var(--green);color:#fff}.btn-main:hover{background:var(--deep)}
+  .btn-ghost{border:1.5px solid var(--ink);background:transparent}
+  .btn-sun{background:var(--sun);color:var(--ink)}
+
+  nav{position:sticky;top:0;z-index:10;background:rgba(246,243,236,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+  nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+  .logo{font-family:Fraunces,serif;font-weight:700;font-size:24px;text-decoration:none;display:flex;align-items:center}
+  .logo i{width:12px;height:12px;border-radius:50%;background:var(--green);box-shadow:14px 0 0 var(--sun);margin-right:24px}
+  nav ul{display:flex;gap:26px;list-style:none;font-size:15px}
+  nav ul a{text-decoration:none;color:var(--soft)}nav ul a:hover{color:var(--ink)}
+
+  .hero{padding:84px 0 70px}
+  .hero .wrap{display:grid;grid-template-columns:1.1fr .9fr;gap:56px;align-items:center}
+  .hero h1{font-size:clamp(40px,5.6vw,66px);margin:14px 0 22px}
+  .hero h1 em{font-style:normal;background:linear-gradient(transparent 62%,var(--sun) 62%)}
+  .lead{font-size:19px;color:var(--soft);max-width:33em}
+  .ctas{display:flex;gap:12px;margin-top:30px;flex-wrap:wrap}
+  .phone{justify-self:center;width:290px;background:var(--ink);border-radius:40px;padding:12px;box-shadow:0 30px 60px -25px rgba(20,33,27,.5);transform:rotate(3deg)}
+  .screen{background:var(--card);border-radius:30px;padding:22px 18px;min-height:500px}
+  .screen .hi{font-size:13px;color:var(--soft)}
+  .screen .ttl{font-family:Fraunces,serif;font-size:22px;font-weight:700;margin:2px 0 16px}
+  .tabs{display:flex;background:var(--paper);border-radius:999px;padding:4px;margin-bottom:14px;font-size:13px;font-weight:600}
+  .tabs span{flex:1;text-align:center;padding:7px;border-radius:999px}.tabs .on{background:var(--green);color:#fff}
+  .rt{border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:10px;font-size:14px}
+  .rt b{display:block;font-size:15px}.rt small{color:var(--soft)}
+  .rt .row{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+  .seats{display:flex;gap:5px}.seats i{width:16px;height:16px;border-radius:5px;background:#e7f3ea;border:1px solid #bfdcc8}.seats i.x{background:var(--ink);border-color:var(--ink)}
+  .price{font-weight:700;color:var(--green)}
+  .mini{background:var(--sun);border-radius:16px;padding:14px;font-size:14px;font-weight:600;margin-top:14px}
+
+  section{padding:84px 0}
+  .head{max-width:660px;margin-bottom:44px}
+  .head h2{font-size:clamp(30px,3.6vw,42px);margin:10px 0 14px}
+  .head p{color:var(--soft)}
+
+  .what{background:var(--ink);color:#eef2ee}
+  .what .kicker{color:var(--sun)}.what .head p{color:#b9c6bd}
+  .facts{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:#2b3a32;border-radius:14px;overflow:hidden}
+  .facts div{background:var(--ink);padding:28px}
+  .facts b{display:block;font-family:Fraunces,serif;font-size:21px;margin-bottom:8px;color:#fff}
+  .facts p{color:#b9c6bd;font-size:16px}
+
+  .modes{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+  .mode{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:34px}
+  .tag{display:inline-block;font-size:12px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;padding:5px 10px;border-radius:999px;background:#e7f3ea;color:var(--deep)}
+  .mode.p .tag{background:#fdf1d3;color:#7a5400}
+  .mode h3{font-size:28px;margin:16px 0 10px}
+  .mode>p{color:var(--soft)}
+  .mode ul{list-style:none;margin-top:18px}
+  .mode li{padding:9px 0;border-top:1px solid var(--line);font-size:16px}
+  .mode li:before{content:"→ ";color:var(--green);font-weight:600}
+
+  .steps{counter-reset:s;display:grid;grid-template-columns:repeat(4,1fr);gap:20px}
+  .step{counter-increment:s;padding-top:20px;border-top:3px solid var(--ink)}
+  .step:before{content:"0" counter(s);font-family:Fraunces,serif;font-size:15px;font-weight:700;color:var(--green)}
+  .step h3{font-size:21px;margin:8px 0}.step p{color:var(--soft);font-size:16px}
+
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:36px 28px}
+  .feat .ico{width:42px;height:42px;border-radius:12px;background:#e7f3ea;display:grid;place-items:center;margin-bottom:14px;font-size:20px}
+  .feat h3{font-size:20px;margin-bottom:6px}.feat p{color:var(--soft);font-size:16px}
+
+  .aud{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+  .card{border-radius:18px;padding:32px;display:flex;flex-direction:column}
+  .card h3{font-size:26px;margin:12px 0 10px}
+  .card p{font-size:16px;flex:1}
+  .card ul{list-style:none;margin:16px 0 24px;font-size:15px}
+  .card li{padding:6px 0}
+  .card li:before{content:"✓ ";font-weight:700}
+  .c1{background:var(--card);border:1px solid var(--line)}.c1 p,.c1 li{color:var(--soft)}.c1 li:before{color:var(--green)}
+  .c2{background:var(--ink);color:#fff}.c2 p,.c2 li{color:#c9d4cc}.c2 li:before{color:var(--sun)}.c2 .kicker{color:var(--sun)}
+  .c3{background:var(--sun)}.c3 .kicker{color:var(--deep)}.c3 li:before{color:var(--deep)}
+
+  .faq details{border-top:1px solid var(--line);padding:20px 0}
+  .faq details:last-child{border-bottom:1px solid var(--line)}
+  .faq summary{cursor:pointer;font-weight:600;font-size:18px;list-style:none;display:flex;justify-content:space-between;gap:16px}
+  .faq summary:after{content:"+";font-size:24px;color:var(--green);line-height:1}
+  .faq details[open] summary:after{content:"–"}
+  .faq details p{color:var(--soft);margin-top:10px;max-width:46em}
+
+  .contact{background:var(--deep);color:#fff}
+  .contact .wrap{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:start}
+  .contact h2{font-size:clamp(32px,4vw,46px);margin:10px 0 16px}
+  .contact .kicker{color:var(--sun)}.contact p{color:#cfe3d6}
+  .channels{display:grid;gap:12px;margin-top:28px}
+  .channel{display:flex;align-items:center;gap:16px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);padding:18px 20px;border-radius:14px;text-decoration:none}
+  .channel:hover{background:rgba(255,255,255,.14)}
+  .channel .ic{width:44px;height:44px;border-radius:12px;background:#fff;display:grid;place-items:center;font-size:20px;flex:none}
+  .channel small{display:block;color:#cfe3d6;font-size:13px;text-transform:uppercase;letter-spacing:.08em}
+  .channel b{font-size:18px;font-weight:600}
+  .pending{outline:2px dashed var(--sun);outline-offset:3px}
+  form{background:var(--card);color:var(--ink);border-radius:18px;padding:30px;display:grid;gap:14px}
+  form h3{font-size:22px}
+  form label{font-size:14px;font-weight:600;display:grid;gap:6px}
+  form input,form select,form textarea{font:inherit;font-size:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink)}
+  form textarea{min-height:90px;resize:vertical}
+  form .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  form .note{font-size:13px;color:var(--soft)}
+  footer{padding:32px 0;font-size:14px;color:var(--soft)}
+  footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  .wa{position:fixed;right:20px;bottom:20px;width:58px;height:58px;border-radius:50%;background:#25d366;display:grid;place-items:center;box-shadow:0 10px 24px rgba(0,0,0,.25);z-index:20}
+  .wa svg{width:30px;height:30px;fill:#fff}
+
+  @media (max-width:900px){
+    nav ul{display:none}
+    .hero .wrap,.contact .wrap,.modes{grid-template-columns:1fr}
+    .phone{transform:none}
+    .facts,.grid3,.aud{grid-template-columns:1fr}
+    .steps{grid-template-columns:1fr 1fr}
+  }
+  @media (max-width:560px){.steps,form .row{grid-template-columns:1fr}section{padding:64px 0}}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a href="#" class="logo"><i></i>Ruky</a>
+    <ul>
+      <li><a href="#que-es">Qué es</a></li>
+      <li><a href="#servicios">Servicios</a></li>
+      <li><a href="#seguridad">Seguridad</a></li>
+      <li><a href="#para-ti">Conductores y empresas</a></li>
+    </ul>
+    <a href="#contacto" class="btn btn-main">Contáctanos</a>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <div>
+      <div class="kicker">Movilidad urbana · Quito, Ecuador</div>
+      <h1>Moverte por Quito, <em>a tu manera.</em></h1>
+      <p class="lead">Ruky es la app de transporte que une dos formas de viajar: <b>rutas compartidas</b> con horario y asiento reservado, para el día a día a menor costo, y <b>carreras privadas</b> puerta a puerta, cuando las necesitas o programadas con anticipación.</p>
+      <div class="ctas">
+        <a href="#servicios" class="btn btn-main">Conoce los servicios</a>
+        <a href="#para-ti" class="btn btn-ghost">Soy conductor / empresa</a>
+      </div>
+    </div>
+    <div class="phone" aria-hidden="true">
+      <div class="screen">
+        <div class="hi">Buenos días 👋</div>
+        <div class="ttl">¿A dónde vamos hoy?</div>
+        <div class="tabs"><span class="on">Rutas</span><span>Carrera privada</span></div>
+        <div class="rt"><b>Norte → Centro</b><small>Salida 06:30 · lunes a viernes</small>
+          <div class="row"><div class="seats"><i class="x"></i><i class="x"></i><i></i><i></i></div><span class="price">por asiento</span></div></div>
+        <div class="rt"><b>Centro → Norte</b><small>Salida 17:30 · lunes a viernes</small>
+          <div class="row"><div class="seats"><i class="x"></i><i></i><i></i><i></i></div><span class="price">por asiento</span></div></div>
+        <div class="mini">🚗 Tu conductor llega en 4 min<br><span style="font-weight:400">Sigue el viaje en el mapa</span></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="que-es" class="what">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Qué es Ruky</div>
+      <h2>Una sola app para el transporte de todos los días.</h2>
+      <p>Ruky conecta a pasajeros con conductores verificados de Quito. Puedes reservar tu asiento en una ruta fija o pedir un carro solo para ti, ver dónde está tu conductor en todo momento y pagar de la forma que te resulte más cómoda.</p>
+    </div>
+    <div class="facts">
+      <div><b>Pensada para Quito</b><p>Rutas, horarios y tarifas en dólares diseñados para la ciudad, en hora local.</p></div>
+      <div><b>Precio claro</b><p>En rutas compartidas pagas un precio fijo por asiento, sin sorpresas por paradas.</p></div>
+      <div><b>Conductores verificados</b><p>Cada conductor pasa una validación de identidad y registra su vehículo antes de trabajar.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="servicios">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Servicios</div>
+      <h2>Dos formas de viajar.</h2>
+      <p>Elige según tu día: ahorra en el trayecto de siempre o ve directo cuando tienes prisa.</p>
+    </div>
+    <div class="modes">
+      <div class="mode">
+        <span class="tag">Rutas compartidas</span>
+        <h3>Tu asiento, tu horario</h3>
+        <p>Rutas fijas con horarios de salida. Reservas con anticipación, eliges la unidad y tu asiento, y compartes el viaje con otros pasajeros que van hacia el mismo lado.</p>
+        <ul>
+          <li>Ves el carro y el conductor antes de reservar</li>
+          <li>Eliges tu asiento en el plano de la unidad</li>
+          <li>Precio fijo por asiento</li>
+          <li>Aviso con anticipación si el viaje se confirma o se cancela, con reembolso</li>
+        </ul>
+      </div>
+      <div class="mode p">
+        <span class="tag">Carreras privadas</span>
+        <h3>Directo, puerta a puerta</h3>
+        <p>Un carro solo para ti. Pídelo al instante o prográmalo para más tarde: al aeropuerto, a una reunión o de regreso a casa.</p>
+        <ul>
+          <li>Pide ahora o programa con hasta 7 días de anticipación</li>
+          <li>Te asignamos el conductor disponible más cercano</li>
+          <li>Ves su ubicación en el mapa hasta que llega</li>
+          <li>Pago en efectivo al final del viaje</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:0">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Cómo funciona</div>
+      <h2>De la app al asiento en cuatro pasos.</h2>
+    </div>
+    <div class="steps">
+      <div class="step"><h3>Descarga Ruky</h3><p>Regístrate con tu número de celular y tu rostro. Sin contraseñas ni códigos por SMS.</p></div>
+      <div class="step"><h3>Elige cómo viajar</h3><p>Busca una ruta compartida o pide una carrera privada con tu origen y destino.</p></div>
+      <div class="step"><h3>Sigue tu viaje</h3><p>Ve en el mapa dónde está tu conductor y escríbele por el chat de la app.</p></div>
+      <div class="step"><h3>Paga y califica</h3><p>Paga con el método que elegiste y califica el viaje para que el servicio mejore.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="seguridad" style="padding-top:0">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Seguridad y pagos</div>
+      <h2>Viaja tranquilo y paga como prefieras.</h2>
+    </div>
+    <div class="grid3">
+      <div class="feat"><div class="ico">🙂</div><h3>Ingreso con tu rostro</h3><p>Tu cuenta se protege con reconocimiento facial, tanto para pasajeros como para conductores.</p></div>
+      <div class="feat"><div class="ico">📍</div><h3>Seguimiento en vivo</h3><p>Sigue el trayecto en el mapa y comparte tu viaje con un familiar mediante un enlace.</p></div>
+      <div class="feat"><div class="ico">💬</div><h3>Chat en la app</h3><p>Coordina con tu conductor sin compartir tu número personal.</p></div>
+      <div class="feat"><div class="ico">💳</div><h3>Varias formas de pago</h3><p>Tarjeta, transferencia bancaria o saldo a favor en rutas compartidas; efectivo en carreras privadas.</p></div>
+      <div class="feat"><div class="ico">👛</div><h3>Saldo a favor</h3><p>Si cancelas a tiempo, el valor de tu reserva vuelve a tu monedero para tu próximo viaje.</p></div>
+      <div class="feat"><div class="ico">🎁</div><h3>Promociones y referidos</h3><p>Viajes y descuentos por promociones, y recompensas por invitar a tus amigos.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="para-ti" style="padding-top:0">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Ruky para todos</div>
+      <h2>Pasajeros, conductores y empresas.</h2>
+    </div>
+    <div class="aud">
+      <div class="card c1">
+        <div class="kicker">Pasajeros</div>
+        <h3>Viaja mejor cada día</h3>
+        <p>Ahorra en tus trayectos frecuentes y ten un carro a mano cuando lo necesites.</p>
+        <ul><li>Rutas con asiento reservado</li><li>Carreras al instante o programadas</li><li>Historial de todos tus viajes</li></ul>
+        <a href="#descarga" class="btn btn-main" style="align-self:flex-start">Descargar la app</a>
+      </div>
+      <div class="card c2">
+        <div class="kicker">Conductores</div>
+        <h3>Maneja con Ruky</h3>
+        <p>Organiza tu jornada con rutas de horario fijo y suma carreras privadas en tus tiempos libres.</p>
+        <ul><li>Toma los horarios de ruta que te convengan</li><li>Recibe solicitudes de carreras cercanas</li><li>Suscripción mensual y promociones para conductores</li></ul>
+        <a href="#contacto" class="btn btn-sun" style="align-self:flex-start">Quiero ser conductor</a>
+      </div>
+      <div class="card c3">
+        <div class="kicker">Empresas</div>
+        <h3>Movilidad corporativa</h3>
+        <p>Vouchers para que tu equipo, tus clientes o invitados viajen por cuenta de la empresa, con el gasto bajo control.</p>
+        <ul><li>Montos, cupos y vigencia definidos por ti</li><li>Sin reembolsos ni efectivo</li><li>Detalle de uso para tu conciliación</li></ul>
+        <a href="#contacto" class="btn btn-main" style="align-self:flex-start">Solicitar propuesta</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="preguntas" class="faq" style="padding-top:0">
+  <div class="wrap">
+    <div class="head"><div class="kicker">Preguntas frecuentes</div><h2>Lo que más nos preguntan.</h2></div>
+    <details><summary>¿Qué diferencia hay entre una ruta compartida y una carrera privada?</summary><p>La ruta compartida tiene recorrido y horario fijos: reservas un asiento y viajas con otros pasajeros a un precio menor. La carrera privada es un carro solo para ti, de tu origen a tu destino, cuando lo pidas.</p></details>
+    <details><summary>¿Qué pasa si una ruta no completa pasajeros?</summary><p>Antes de la salida revisamos si el viaje se confirma. Si se cancela, te avisamos en la app con anticipación y te devolvemos el valor completo.</p></details>
+    <details><summary>¿Necesito una contraseña?</summary><p>No. Ingresas con tu número de celular y la verificación de tu rostro desde la cámara del teléfono.</p></details>
+    <details><summary>¿En qué ciudades funciona Ruky?</summary><p>Por ahora operamos en Quito.</p></details>
+    <details><summary>¿Cómo funcionan los vouchers para empresas?</summary><p>Tu empresa define el monto, el cupo y la vigencia de cada voucher. Tus colaboradores o invitados lo aplican al viajar y tú recibes el detalle de uso. Escríbenos para armar una propuesta.</p></details>
+  </div>
+</section>
+
+<section id="contacto" class="contact">
+  <div class="wrap">
+    <div id="descarga">
+      <div class="kicker">Contacto</div>
+      <h2>Hablemos.</h2>
+      <p>¿Quieres viajar, manejar o mover a tu equipo con Ruky? Escríbenos y te respondemos en horario laboral.</p>
+      <div class="channels">
+        <a class="channel" id="ch-wa" target="_blank" rel="noopener"><span class="ic">💬</span><span><small>WhatsApp</small><b data-c="whatsappLabel"></b></span></a>
+        <a class="channel" id="ch-tel"><span class="ic">📞</span><span><small>Teléfono</small><b data-c="phoneLabel"></b></span></a>
+        <a class="channel" id="ch-mail"><span class="ic">✉️</span><span><small>Correo</small><b data-c="email"></b></span></a>
+        <a class="channel" id="ch-app" target="_blank" rel="noopener"><span class="ic">📲</span><span><small>Descarga la app</small><b data-c="appLabel"></b></span></a>
+        <div class="channel"><span class="ic">📍</span><span><small>Oficina</small><b data-c="address"></b></span></div>
+      </div>
+    </div>
+    <form id="lead">
+      <h3>Escríbenos</h3>
+      <div class="row">
+        <label>Nombre<input name="nombre" required></label>
+        <label>Soy
+          <select name="perfil"><option>Pasajero</option><option>Conductor</option><option>Empresa</option><option>Anunciante</option></select>
+        </label>
+      </div>
+      <label>Empresa (opcional)<input name="empresa"></label>
+      <label>Mensaje<textarea name="mensaje" placeholder="Cuéntanos qué necesitas…"></textarea></label>
+      <button class="btn btn-main" type="submit" style="justify-content:center">Enviar por WhatsApp</button>
+      <p class="note">Se abre WhatsApp con tu mensaje listo. Esta página no guarda tus datos.</p>
+    </form>
+  </div>
+</section>
+
+<footer><div class="wrap"><span>© <span id="yr"></span> Ruky · Movilidad urbana en Quito, Ecuador</span><span>ruky.kuntur.tech</span></div></footer>
+
+<a class="wa" id="wa-float" target="_blank" rel="noopener" aria-label="Escríbenos por WhatsApp"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm5.3 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.2-1.6-1.2-3s.8-2.2 1-2.5c.3-.3.6-.4.8-.4h.6c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1 2.1 1.4 2.4 1.5.3.1.5.1.6-.1l.9-1.1c.2-.3.4-.2.7-.1l2 1c.3.1.5.2.5.3.1.2.1.7-.1 1.2Z"/></svg></a>
+
+<script>
+/* ============================================================
+   DATOS DE CONTACTO — reemplaza estos valores y listo.
+   whatsapp/phone: solo dígitos con código de país (593...)
+   ============================================================ */
+const CONTACT = {
+  whatsapp:      "593000000000",            // ← tu WhatsApp, ej. 593991234567
+  whatsappLabel: "[+593 XX XXX XXXX]",
+  phone:         "593000000000",            // ← teléfono para llamadas
+  phoneLabel:    "[+593 X XXX XXXX]",
+  email:         "[hola@tudominio]",        // ← correo de contacto
+  appUrl:        "",                        // ← enlace de Google Play cuando esté publicada
+  appLabel:      "[Próximamente en Google Play]",
+  address:       "[Dirección de la oficina, Quito]"
+};
+
+(function(){
+  const pending = v => /^\[|0{9}$/.test(v);
+  document.querySelectorAll("[data-c]").forEach(el => {
+    const v = CONTACT[el.dataset.c]; el.textContent = v;
+    if (pending(v)) el.closest(".channel").classList.add("pending");
+  });
+  const wa = m => "https://wa.me/" + CONTACT.whatsapp + (m ? "?text=" + encodeURIComponent(m) : "");
+  const hello = "Hola Ruky, quiero más información.";
+  document.getElementById("ch-wa").href = wa(hello);
+  document.getElementById("wa-float").href = wa(hello);
+  document.getElementById("ch-tel").href = "tel:+" + CONTACT.phone;
+  document.getElementById("ch-mail").href = "mailto:" + CONTACT.email + "?subject=" + encodeURIComponent("Información Ruky");
+  const app = document.getElementById("ch-app");
+  if (CONTACT.appUrl) app.href = CONTACT.appUrl; else app.removeAttribute("target");
+  document.getElementById("yr").textContent = new Date().getFullYear();
+  document.getElementById("lead").addEventListener("submit", e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const m = "Hola Ruky, soy " + f.get("nombre") + " (" + f.get("perfil") + ")." +
+      (f.get("empresa") ? "\nEmpresa: " + f.get("empresa") : "") +
+      (f.get("mensaje") ? "\n" + f.get("mensaje") : "");
+    window.open(wa(m), "_blank", "noopener");
+  });
+})();
+</script>
+</body>
+</html>

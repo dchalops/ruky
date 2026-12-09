@@ -1,0 +1,83 @@
+version: '3.9'
+
+services:
+  # ── PostgreSQL 16 ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: booking-postgres
+    environment:
+      POSTGRES_USER: booking_user
+      POSTGRES_PASSWORD: booking_pass
+      POSTGRES_DB: booking_db
+    ports:
+      - '5435:5432'
+    volumes:
+      - booking_pgdata:/var/lib/postgresql/data
+      - ../../database/booking-service/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U booking_user -d booking_db']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis 7 ───────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: booking-redis
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    ports:
+      - '6382:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── RabbitMQ ──────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: booking-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: booking
+      RABBITMQ_DEFAULT_PASS: booking_pass
+    ports:
+      - '5675:5672'
+      - '15675:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_running']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Booking Service ───────────────────────────────────────────
+  booking-service:
+    build:
+      context: ../
+      dockerfile: deployments/Dockerfile
+    container_name: booking-service
+    ports:
+      - '3004:3004'
+    environment:
+      PORT: 3004
+      ENVIRONMENT: production
+      DATABASE_URL: postgres://booking_user:booking_pass@postgres:5432/booking_db?sslmode=disable
+      DB_MAX_CONNS: 20
+      DB_MIN_CONNS: 5
+      REDIS_ADDR: redis:6379
+      RABBITMQ_URL: amqp://booking:booking_pass@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: booking.events
+      JWT_ACCESS_SECRET: change-me-in-production
+      MATCHING_SERVICE_URL: http://matching-service:3005
+      PRICING_SERVICE_URL: http://pricing-service:3003
+      NOTIFICATION_SERVICE_URL: http://notification-service:3006
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  booking_pgdata:

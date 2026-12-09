@@ -1,0 +1,14 @@
+{
+  "passenger": {
+    "latest": 3,
+    "min": 2,
+    "url": "https://ruky.kuntur.tech/descargas/ruky-pasajero.apk",
+    "notes": "Hay una nueva versión de Ruky con mejoras y correcciones."
+  },
+  "driver": {
+    "latest": 4,
+    "min": 2,
+    "url": "https://ruky.kuntur.tech/descargas/ruky-conductor.apk",
+    "notes": "Hay una nueva versión de Ruky Conductor con mejoras y correcciones."
+  }
+}

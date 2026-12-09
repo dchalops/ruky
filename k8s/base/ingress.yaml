@@ -1,0 +1,249 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ruky-api-ingress
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    version: v1
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/use-regex: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - api.ruky.ec
+      secretName: ruky-api-tls
+  rules:
+    - host: api.ruky.ec
+      http:
+        paths:
+          - path: /api/v1/auth
+            pathType: Prefix
+            backend:
+              service:
+                name: auth-service
+                port:
+                  number: 3001
+          - path: /api/v1/routes
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-service
+                port:
+                  number: 3003
+          - path: /api/v1/categories
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-service
+                port:
+                  number: 3003
+          - path: /api/v1/stops
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-service
+                port:
+                  number: 3003
+          - path: /api/v1/schedules
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-service
+                port:
+                  number: 3003
+          - path: /api/v1/vehicles
+            pathType: Prefix
+            backend:
+              service:
+                name: catalog-service
+                port:
+                  number: 3003
+          - path: /api/v1/bookings
+            pathType: Prefix
+            backend:
+              service:
+                name: booking-service
+                port:
+                  number: 3004
+          - path: /api/v1/trips
+            pathType: Prefix
+            backend:
+              service:
+                name: booking-service
+                port:
+                  number: 3004
+          - path: /api/v1/matching
+            pathType: Prefix
+            backend:
+              service:
+                name: matching-service
+                port:
+                  number: 3005
+          - path: /api/v1/assignments
+            pathType: Prefix
+            backend:
+              service:
+                name: matching-service
+                port:
+                  number: 3005
+          - path: /api/v1/pricing
+            pathType: Prefix
+            backend:
+              service:
+                name: pricing-service
+                port:
+                  number: 3006
+          - path: /api/v1/quotes
+            pathType: Prefix
+            backend:
+              service:
+                name: pricing-service
+                port:
+                  number: 3006
+          - path: /api/v1/locations
+            pathType: Prefix
+            backend:
+              service:
+                name: location-service
+                port:
+                  number: 3007
+          - path: /ws/locations
+            pathType: Prefix
+            backend:
+              service:
+                name: location-service
+                port:
+                  number: 3007
+          - path: /api/v1/payments
+            pathType: Prefix
+            backend:
+              service:
+                name: payment-service
+                port:
+                  number: 3009
+          - path: /api/v1/webhooks/stripe
+            pathType: Prefix
+            backend:
+              service:
+                name: payment-service
+                port:
+                  number: 3009
+          - path: /api/v1/ratings
+            pathType: Prefix
+            backend:
+              service:
+                name: rating-service
+                port:
+                  number: 3010
+          - path: /api/v1/reports
+            pathType: Prefix
+            backend:
+              service:
+                name: rating-service
+                port:
+                  number: 3010
+          - path: /api/v1/notifications
+            pathType: Prefix
+            backend:
+              service:
+                name: notification-service
+                port:
+                  number: 3011
+          - path: /api/v1/dispatch
+            pathType: Prefix
+            backend:
+              service:
+                name: dispatch-service
+                port:
+                  number: 3008
+          - path: /ws/dispatch
+            pathType: Prefix
+            backend:
+              service:
+                name: dispatch-service
+                port:
+                  number: 3008
+          - path: /api/v1/admin
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-bff
+                port:
+                  number: 3012
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ruky-location-ws-ingress
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: location-service
+    version: v1
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$remote_addr"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - api.ruky.ec
+      secretName: ruky-api-tls
+  rules:
+    - host: api.ruky.ec
+      http:
+        paths:
+          - path: /ws/locations
+            pathType: Prefix
+            backend:
+              service:
+                name: location-service
+                port:
+                  number: 3007
+          - path: /ws/dispatch
+            pathType: Prefix
+            backend:
+              service:
+                name: dispatch-service
+                port:
+                  number: 3008
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ruky-admin-ingress
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: admin-web
+    version: v1
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - admin.ruky.ec
+      secretName: ruky-admin-tls
+  rules:
+    - host: admin.ruky.ec
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-web
+                port:
+                  number: 80

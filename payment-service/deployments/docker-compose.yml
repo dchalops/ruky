@@ -1,0 +1,66 @@
+version: '3.9'
+
+services:
+  payment-db:
+    image: postgres:16-alpine
+    container_name: ruky-payment-db
+    environment:
+      POSTGRES_DB: payment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - '5439:5432'
+    volumes:
+      - payment_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  payment-redis:
+    image: redis:7-alpine
+    container_name: ruky-payment-redis
+    ports:
+      - '6387:6379'
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  payment-rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: ruky-payment-rabbitmq
+    ports:
+      - '5680:5672'
+      - '15680:15672'
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_port_connectivity']
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  payment-service:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+    container_name: ruky-payment-service
+    ports:
+      - '3009:3009'
+    env_file:
+      - ../.env
+    depends_on:
+      payment-db:
+        condition: service_healthy
+      payment-redis:
+        condition: service_healthy
+      payment-rabbitmq:
+        condition: service_healthy
+
+volumes:
+  payment_pg_data:

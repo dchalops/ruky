@@ -1,0 +1,34 @@
+# Caddy: HTTPS automático (Let's Encrypt) para la API y el panel.
+# Dominios gratuitos posibles: <ip>.sslip.io (sin registro) o DuckDNS.
+
+{
+	email {$ACME_EMAIL}
+}
+
+# API para las apps (Kong enruta a los microservicios). Incluye /uploads
+# (fotos de vehículos y avatares) y los WebSocket de seguimiento.
+{$API_DOMAIN} {
+	encode gzip
+	reverse_proxy kong:8000
+}
+
+# Panel administrativo: estáticos en admin-web y /api, /uploads → Kong.
+{$ADMIN_DOMAIN} {
+	encode gzip
+	handle /api/* {
+		reverse_proxy kong:8000
+	}
+	handle /uploads/* {
+		reverse_proxy kong:8000
+	}
+	handle {
+		reverse_proxy admin-web:80
+	}
+}
+
+# Página informativa Ruky Empresas (vouchers corporativos).
+{$WEB_DOMAIN} {
+	encode gzip
+	root * /srv/ruky-web
+	file_server
+}

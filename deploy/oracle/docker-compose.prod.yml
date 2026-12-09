@@ -1,0 +1,99 @@
+# ─────────────────────────────────────────────────────────────────────
+# Ruky — capa de producción para un servidor único (Oracle Cloud Always
+# Free, ARM 2 OCPU / 12 GB). Se usa ENCIMA del docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f deploy/oracle/docker-compose.prod.yml \
+#     --env-file deploy/oracle/.env.prod up -d --build
+#
+# Cambios respecto a desarrollo:
+#   - Solo Caddy publica puertos (80/443, HTTPS automático). Bases de datos,
+#     RabbitMQ, Kong y los servicios quedan en la red interna de Docker.
+#   - PostGIS multi-arquitectura (la imagen postgis/postgis es solo x86).
+#   - Kong con 1 worker (bajaba ~1.5 GB → ~200 MB) y API de admin cerrada.
+#   - Panel compilado (nginx) en vez del servidor de desarrollo de Vite.
+#   - Todos los contenedores se reinician solos.
+# Los secretos JWT salen de .env.prod (docker-compose.yml los interpola).
+# ─────────────────────────────────────────────────────────────────────
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: ruky-caddy
+    networks:
+      - app-network
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?Falta API_DOMAIN en .env.prod}
+      ADMIN_DOMAIN: ${ADMIN_DOMAIN:?Falta ADMIN_DOMAIN en .env.prod}
+      ACME_EMAIL: ${ACME_EMAIL:?Falta ACME_EMAIL en .env.prod}
+      WEB_DOMAIN: ${WEB_DOMAIN:-ruky.kuntur.tech}
+    volumes:
+      - ./deploy/oracle/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/oracle/ruky-web:/srv/ruky-web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - kong
+      - admin-web
+
+  postgres:
+    image: imresamu/postgis:16-3.4   # mismo Dockerfile que postgis/postgis, con arm64
+    restart: unless-stopped
+    ports: !reset []
+
+  timescaledb:
+    restart: unless-stopped
+    ports: !reset []
+
+  redis:
+    restart: unless-stopped
+    ports: !reset []
+
+  rabbitmq:
+    restart: unless-stopped
+    ports: !reset []
+
+  kong:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      KONG_NGINX_WORKER_PROCESSES: "1"
+      KONG_ADMIN_LISTEN: "off"
+      KONG_LOG_LEVEL: notice
+
+  admin-web:
+    build:
+      context: ./admin-web
+      dockerfile: Dockerfile
+      target: production
+    image: ruky/admin-web:prod
+    restart: unless-stopped
+    ports: !reset []
+    volumes: !reset []
+
+  auth-service:         { restart: unless-stopped, ports: !reset [] }
+  user-service:         { restart: unless-stopped, ports: !reset [] }
+  catalog-service:      { restart: unless-stopped, ports: !reset [] }
+  booking-service:      { restart: unless-stopped, ports: !reset [] }
+  matching-service:     { restart: unless-stopped, ports: !reset [] }
+  pricing-service:      { restart: unless-stopped, ports: !reset [] }
+  location-service:     { restart: unless-stopped, ports: !reset [] }
+  dispatch-service:     { restart: unless-stopped, ports: !reset [] }
+  payment-service:      { restart: unless-stopped, ports: !reset [] }
+  rating-service:       { restart: unless-stopped, ports: !reset [] }
+  notification-service:
+    restart: unless-stopped
+    ports: !reset []
+    # Push (Firebase Cloud Messaging, gratis): cuenta de servicio de Firebase,
+    # fuera de git, solo lectura. .env.prod: FIREBASE_PROJECT_ID y
+    # FIREBASE_SERVICE_ACCOUNT_PATH=/run/secrets/firebase-service-account.json
+    volumes:
+      - ./deploy/oracle/secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
+  admin-bff:            { restart: unless-stopped, ports: !reset [] }
+
+volumes:
+  caddy_data:
+  caddy_config:

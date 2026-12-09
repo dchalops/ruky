@@ -1,0 +1,1174 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Auth Service API
+  version: 1.0.0
+  description: |
+    Autenticación y autorización de la plataforma Ruky.
+    OTP por SMS, JWT con rotación de refresh tokens, 2FA para roles administrativos.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3001
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Registration
+    description: Registro de nuevos usuarios
+  - name: OTP
+    description: Solicitud y verificación de códigos OTP
+  - name: Session
+    description: Login, refresh, logout
+  - name: Password
+    description: Restablecimiento de contraseña (admin/support)
+  - name: 2FA
+    description: Autenticación de dos factores (admin/support)
+  - name: Profile
+    description: Perfil del usuario autenticado
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Registration ────────────────────────────────────────────
+  /api/v1/auth/register/client:
+    post:
+      operationId: registerClient
+      tags: [Registration]
+      security: []
+      summary: Registrar nuevo cliente
+      description: |
+        Crea una cuenta CLIENT y envía OTP al teléfono proporcionado.
+        El usuario debe verificar el OTP con POST /otp/verify para activar la cuenta.
+        Errores de negocio: PHONE_ALREADY_EXISTS, EMAIL_ALREADY_EXISTS.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterClientRequest"
+            example:
+              phone: "+593991234567"
+              email: "maria.garcia@example.com"
+              first_name: "María"
+              last_name: "García"
+      responses:
+        "201":
+          description: Cuenta creada — OTP enviado al teléfono
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterResponse"
+              example:
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                otp_expires_at: "2026-05-06T15:05:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Teléfono o email ya registrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PHONE_ALREADY_EXISTS
+                title: Teléfono ya registrado
+                status: 409
+                detail: "El teléfono +593991234567 ya está asociado a una cuenta"
+                instance: "/api/v1/auth/register/client"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/auth/register/driver:
+    post:
+      operationId: registerDriver
+      tags: [Registration]
+      security: []
+      summary: Registrar nuevo conductor
+      description: |
+        Crea una cuenta DRIVER con datos adicionales de licencia.
+        Requiere verificación OTP y posterior subida de documentos en user-service.
+        Errores de negocio: PHONE_ALREADY_EXISTS, EMAIL_ALREADY_EXISTS.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterDriverRequest"
+            example:
+              phone: "+593992345678"
+              email: "juan.perez@example.com"
+              first_name: "Juan"
+              last_name: "Pérez"
+              license_number: "EC-1710-009876"
+      responses:
+        "201":
+          description: Cuenta DRIVER creada — OTP enviado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterResponse"
+              example:
+                user_id: "660e8400-e29b-41d4-a716-446655440001"
+                otp_expires_at: "2026-05-06T15:05:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Teléfono o email ya registrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PHONE_ALREADY_EXISTS
+                title: Teléfono ya registrado
+                status: 409
+                detail: "El teléfono +593992345678 ya está asociado a una cuenta"
+                instance: "/api/v1/auth/register/driver"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Rostro (reemplaza al OTP por SMS) ──────────────────────
+  /api/v1/auth/face/challenge:
+    post:
+      operationId: faceChallenge
+      tags: [Face]
+      security: []
+      summary: Iniciar verificación facial
+      description: |
+        Devuelve un challenge de un solo uso (vence en FACE_CHALLENGE_TTL_SECONDS, 180 s por defecto)
+        ligado al teléfono, e indica si la cuenta existe y si ya tiene rostro registrado.
+        Solo cuentas CLIENT/DRIVER (staff: 403 FACE_LOGIN_NOT_ALLOWED).
+        Errores: ACCOUNT_SUSPENDED (403), FACE_LOCKED (429, tras 5 intentos fallidos), RATE_LIMITED (429).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone:
+                  type: string
+                  pattern: '^\+593\d{9}$'
+                  example: "+593991234567"
+      responses:
+        "200":
+          description: Challenge creado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FaceChallenge"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/auth/face/verify:
+    post:
+      operationId: faceVerify
+      tags: [Face]
+      security: []
+      summary: Verificar el rostro e iniciar sesión
+      description: |
+        Recibe dos fotos JPEG (base64 o data URL): de frente y con la cabeza girada. El servidor
+        comprueba un solo rostro por foto, tamaño mínimo, que la primera sea frontal
+        (|yaw| ≤ FACE_FRONT_MAX_YAW) y el giro (Δyaw ≥ FACE_TURN_MIN_YAW), que ambas sean la misma
+        persona y el modelo de vida (liveness). Luego:
+        - teléfono nuevo + `register: true` (app pasajero) → crea la cuenta CLIENT activa con el rostro;
+        - cuenta sin rostro → registra el rostro (primer inicio de sesión facial);
+        - cuenta con rostro → la foto frontal debe coincidir (similitud ≥ FACE_MATCH_THRESHOLD).
+        Tras FACE_MAX_ATTEMPTS (5) fallos la cuenta queda bloqueada FACE_LOCK_SECONDS (15 min);
+        soporte puede restablecer el rostro desde el panel.
+        Errores 422 (no cuentan como intento): FACE_NOT_DETECTED, FACE_MULTIPLE, FACE_TOO_SMALL,
+        FACE_NOT_FRONTAL, FACE_NO_TURN, FACE_IMAGE_INVALID. 401 (cuentan): FACE_MISMATCH,
+        FACE_LIVENESS_FAILED. 400 FACE_CHALLENGE_INVALID, 404 PHONE_NOT_FOUND, 429 FACE_LOCKED,
+        503 FACE_ENGINE_UNAVAILABLE.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, challengeId, frontImage, turnImage]
+              properties:
+                phone: { type: string, example: "+593991234567" }
+                challengeId: { type: string, format: uuid }
+                frontImage: { type: string, description: "JPEG en base64, máx. 4 000 000 caracteres" }
+                turnImage: { type: string, description: "JPEG en base64, máx. 4 000 000 caracteres" }
+                register: { type: boolean, description: "Solo app pasajero: crea la cuenta si el teléfono no existe" }
+      responses:
+        "200":
+          description: Sesión iniciada
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/AuthTokens"
+                  - type: object
+                    properties:
+                      face_enrolled: { type: boolean, description: "El rostro se registró en esta llamada" }
+                      is_new_user: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/users/{id}/face:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: adminGetUserFace
+      tags: [Face]
+      summary: Rostro de acceso del usuario (ADMIN, SUPER_ADMIN, SUPPORT)
+      description: Estado, fechas, bloqueo por intentos y foto de registro (data URL JPEG) para compararla con la cédula.
+      responses:
+        "200":
+          description: Estado del rostro
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  userId: { type: string, format: uuid }
+                  enrolled: { type: boolean }
+                  enrolledAt: { type: string, format: date-time, nullable: true }
+                  lastVerifiedAt: { type: string, format: date-time, nullable: true }
+                  locked: { type: boolean }
+                  lockedSeconds: { type: integer }
+                  photo: { type: string, nullable: true, description: "data:image/jpeg;base64,..." }
+    delete:
+      operationId: adminResetUserFace
+      tags: [Face]
+      summary: Restablecer el rostro (ADMIN, SUPER_ADMIN)
+      description: Borra el rostro y el bloqueo; el próximo inicio de sesión en la app lo registra de nuevo. Publica `user.face_reset`.
+      responses:
+        "200":
+          description: Rostro restablecido
+
+  # ─── OTP (deshabilitado: OTP_SMS_ENABLED=false → 410 OTP_DISABLED) ───
+  /api/v1/auth/otp/request:
+    post:
+      operationId: requestOtp
+      deprecated: true
+      tags: [OTP]
+      security: []
+      summary: Solicitar código OTP por SMS
+      description: |
+        Envía un código de 6 dígitos al teléfono indicado.
+        Rate limit: 3 solicitudes cada 10 minutos por número.
+        Errores de negocio: OTP_RATE_LIMITED, PHONE_NOT_FOUND (para LOGIN/PASSWORD_RESET).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtpRequestBody"
+            example:
+              phone: "+593991234567"
+              purpose: "LOGIN"
+      responses:
+        "200":
+          description: OTP enviado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OtpResponse"
+              example:
+                otp_expires_at: "2026-05-06T15:05:00Z"
+                phone_masked: "***4567"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Teléfono no registrado (para purpose LOGIN o PASSWORD_RESET)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PHONE_NOT_FOUND
+                title: Teléfono no registrado
+                status: 404
+                detail: "No existe una cuenta con el teléfono +593991234567"
+                instance: "/api/v1/auth/otp/request"
+        "429":
+          description: Límite de OTPs excedido
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Segundos hasta poder solicitar otro OTP
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: OTP_RATE_LIMITED
+                title: Límite de envío excedido
+                status: 429
+                detail: "Has solicitado 3 códigos en 10 minutos. Intenta en 420 segundos"
+                instance: "/api/v1/auth/otp/request"
+
+  /api/v1/auth/otp/verify:
+    post:
+      operationId: verifyOtp
+      deprecated: true
+      tags: [OTP]
+      security: []
+      summary: Verificar código OTP
+      description: |
+        Verifica el código OTP y devuelve tokens de sesión si es correcto.
+        Máximo 5 intentos por código; tras superarlos el código se invalida.
+        Errores de negocio: OTP_INVALID, OTP_EXPIRED, OTP_MAX_ATTEMPTS, ACCOUNT_SUSPENDED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtpVerifyBody"
+            example:
+              phone: "+593991234567"
+              code: "483921"
+              purpose: "LOGIN"
+      responses:
+        "200":
+          description: OTP válido — sesión iniciada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokens"
+              example:
+                access_token: "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1NTBlODQwMC..."
+                refresh_token: "rt_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+                expires_in: 900
+                user:
+                  id: "550e8400-e29b-41d4-a716-446655440000"
+                  phone: "+593991234567"
+                  email: "maria.garcia@example.com"
+                  first_name: "María"
+                  last_name: "García"
+                  role: "CLIENT"
+                  status: "ACTIVE"
+                  avatar_url: null
+                  language: "es"
+                  created_at: "2026-05-01T10:30:00Z"
+        "401":
+          description: Código OTP inválido o expirado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalid:
+                  summary: Código incorrecto
+                  value:
+                    type: OTP_INVALID
+                    title: Código incorrecto
+                    status: 401
+                    detail: "El código ingresado no es válido. Te quedan 4 intentos"
+                    instance: "/api/v1/auth/otp/verify"
+                expired:
+                  summary: Código expirado
+                  value:
+                    type: OTP_EXPIRED
+                    title: Código expirado
+                    status: 401
+                    detail: "El código ha expirado. Solicita uno nuevo"
+                    instance: "/api/v1/auth/otp/verify"
+                max_attempts:
+                  summary: Máximo de intentos
+                  value:
+                    type: OTP_MAX_ATTEMPTS
+                    title: Máximo de intentos alcanzado
+                    status: 401
+                    detail: "Has superado el límite de 5 intentos. Solicita un nuevo código"
+                    instance: "/api/v1/auth/otp/verify"
+        "403":
+          description: Cuenta suspendida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ACCOUNT_SUSPENDED
+                title: Cuenta suspendida
+                status: 403
+                detail: "Tu cuenta está suspendida. Contacta soporte"
+                instance: "/api/v1/auth/otp/verify"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Session ─────────────────────────────────────────────────
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [Session]
+      security: []
+      summary: Iniciar sesión
+      description: |
+        Login vía teléfono+OTP (clientes/conductores) o email+contraseña (admin/support).
+        Si el usuario tiene 2FA habilitado, retorna tempToken en lugar de access_token.
+        Errores de negocio: INVALID_CREDENTIALS, ACCOUNT_SUSPENDED, TWO_FACTOR_REQUIRED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginBody"
+            examples:
+              otp_login:
+                summary: Login con OTP (cliente/conductor)
+                value:
+                  phone: "+593991234567"
+                  code: "483921"
+              password_login:
+                summary: Login con contraseña (admin)
+                value:
+                  email: "admin@ruky.com"
+                  password: "S3cur3P@ssw0rd!"
+      responses:
+        "200":
+          description: Sesión iniciada (o 2FA requerido)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/AuthTokens"
+                  - $ref: "#/components/schemas/TwoFactorRequired"
+              examples:
+                tokens:
+                  summary: Login exitoso
+                  value:
+                    access_token: "eyJhbGciOiJSUzI1NiJ9..."
+                    refresh_token: "rt_x9y8z7w6v5u4t3s2r1q0"
+                    expires_in: 900
+                    user:
+                      id: "550e8400-e29b-41d4-a716-446655440000"
+                      phone: "+593991234567"
+                      role: "CLIENT"
+                      status: "ACTIVE"
+                      language: "es"
+                      created_at: "2026-05-01T10:30:00Z"
+                two_factor:
+                  summary: 2FA requerido
+                  value:
+                    two_factor_required: true
+                    temp_token: "2fa_tmp_k8j7h6g5f4d3s2a1"
+        "401":
+          description: Credenciales inválidas
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_CREDENTIALS
+                title: Credenciales inválidas
+                status: 401
+                detail: "El teléfono o código proporcionado no es válido"
+                instance: "/api/v1/auth/login"
+        "403":
+          description: Cuenta suspendida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ACCOUNT_SUSPENDED
+                title: Cuenta suspendida
+                status: 403
+                detail: "Tu cuenta ha sido suspendida. Contacta soporte"
+                instance: "/api/v1/auth/login"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshTokens
+      tags: [Session]
+      security: []
+      summary: Renovar tokens de sesión
+      description: |
+        Rota el refresh token y emite nuevo par access+refresh.
+        Si el refresh token ya fue usado (reuse), revoca toda la familia de tokens.
+        Errores de negocio: TOKEN_INVALID, TOKEN_EXPIRED, TOKEN_REUSE_DETECTED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshBody"
+            example:
+              refresh_token: "rt_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+      responses:
+        "200":
+          description: Tokens renovados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokens"
+              example:
+                access_token: "eyJhbGciOiJSUzI1NiJ9.nuevo..."
+                refresh_token: "rt_newtoken1234567890abcdef"
+                expires_in: 900
+                user:
+                  id: "550e8400-e29b-41d4-a716-446655440000"
+                  role: "CLIENT"
+                  status: "ACTIVE"
+                  language: "es"
+        "401":
+          description: Refresh token inválido o expirado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                expired:
+                  summary: Token expirado
+                  value:
+                    type: TOKEN_EXPIRED
+                    title: Token expirado
+                    status: 401
+                    detail: "El refresh token ha expirado. Inicia sesión nuevamente"
+                    instance: "/api/v1/auth/refresh"
+                reuse:
+                  summary: Reuso detectado — posible robo
+                  value:
+                    type: TOKEN_REUSE_DETECTED
+                    title: Sesión comprometida
+                    status: 401
+                    detail: "Se detectó reuso de un token ya rotado. Todas las sesiones han sido revocadas"
+                    instance: "/api/v1/auth/refresh"
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [Session]
+      summary: Cerrar sesión
+      description: |
+        Revoca el refresh token actual. No revoca otros dispositivos.
+        Requiere autenticación.
+      responses:
+        "204":
+          description: Sesión cerrada
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ─── Password ────────────────────────────────────────────────
+  /api/v1/auth/password/reset/request:
+    post:
+      operationId: requestPasswordReset
+      tags: [Password]
+      security: []
+      summary: Solicitar restablecimiento de contraseña
+      description: |
+        Envía un enlace de restablecimiento al teléfono o email asociado.
+        Solo aplica a roles ADMIN, SUPER_ADMIN, SUPPORT que usan contraseña.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetRequestBody"
+            example:
+              email: "admin@ruky.com"
+      responses:
+        "200":
+          description: Instrucciones enviadas (siempre 200 para no revelar existencia)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+              example:
+                message: "Si el correo está registrado, recibirás instrucciones para restablecer tu contraseña"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/auth/password/reset/confirm:
+    post:
+      operationId: confirmPasswordReset
+      tags: [Password]
+      security: []
+      summary: Confirmar nueva contraseña
+      description: |
+        Restablece la contraseña usando el token recibido por email/SMS.
+        El token expira en 1 hora y es de un solo uso.
+        Errores de negocio: RESET_TOKEN_INVALID, RESET_TOKEN_EXPIRED, PASSWORD_TOO_WEAK.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetConfirmBody"
+            example:
+              token: "rst_a1b2c3d4e5f6g7h8i9j0"
+              new_password: "N3wS3cur3P@ss!"
+      responses:
+        "200":
+          description: Contraseña restablecida
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+              example:
+                message: "Contraseña actualizada correctamente. Inicia sesión con tu nueva contraseña"
+        "401":
+          description: Token inválido o expirado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: RESET_TOKEN_EXPIRED
+                title: Token expirado
+                status: 401
+                detail: "El enlace de restablecimiento ha expirado. Solicita uno nuevo"
+                instance: "/api/v1/auth/password/reset/confirm"
+        "422":
+          description: Contraseña no cumple requisitos
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PASSWORD_TOO_WEAK
+                title: Contraseña insegura
+                status: 422
+                detail: "La contraseña debe tener mínimo 8 caracteres, una mayúscula, un número y un símbolo"
+                instance: "/api/v1/auth/password/reset/confirm"
+
+  # ─── 2FA ─────────────────────────────────────────────────────
+  /api/v1/auth/2fa/enable:
+    post:
+      operationId: enable2FA
+      tags: [2FA]
+      summary: Habilitar autenticación de dos factores
+      description: |
+        Genera un secreto TOTP y códigos de respaldo.
+        Solo disponible para ADMIN, SUPER_ADMIN, SUPPORT.
+        El usuario debe verificar con POST /2fa/verify para completar la activación.
+      responses:
+        "200":
+          description: Secreto 2FA generado — verificar para activar
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TwoFactorSetup"
+              example:
+                secret: "JBSWY3DPEHPK3PXP"
+                qr_code: "data:image/png;base64,iVBORw0KGgoAAAAN..."
+                backup_codes:
+                  - "A1B2-C3D4"
+                  - "E5F6-G7H8"
+                  - "I9J0-K1L2"
+                  - "M3N4-O5P6"
+                  - "Q7R8-S9T0"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/auth/2fa/verify:
+    post:
+      operationId: verify2FA
+      tags: [2FA]
+      security: []
+      summary: Verificar código 2FA
+      description: |
+        Verifica el código TOTP y retorna tokens de sesión completos.
+        Requiere el temp_token obtenido en el login.
+        Errores de negocio: TOTP_INVALID, TEMP_TOKEN_EXPIRED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TwoFactorVerifyBody"
+            example:
+              totp: "482916"
+              temp_token: "2fa_tmp_k8j7h6g5f4d3s2a1"
+      responses:
+        "200":
+          description: 2FA verificado — sesión completa
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokens"
+              example:
+                access_token: "eyJhbGciOiJSUzI1NiJ9.admin..."
+                refresh_token: "rt_admin_token_1234567890"
+                expires_in: 900
+                user:
+                  id: "a0000000-0000-4000-8000-000000000001"
+                  email: "admin@ruky.com"
+                  role: "SUPER_ADMIN"
+                  status: "ACTIVE"
+                  language: "es"
+        "401":
+          description: Código TOTP inválido o temp_token expirado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TOTP_INVALID
+                title: Código 2FA inválido
+                status: 401
+                detail: "El código ingresado no es correcto"
+                instance: "/api/v1/auth/2fa/verify"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Profile ─────────────────────────────────────────────────
+  /api/v1/auth/me:
+    get:
+      operationId: getMe
+      tags: [Profile]
+      summary: Obtener perfil del usuario autenticado
+      description: |
+        Retorna los datos del usuario asociado al JWT del request.
+        Incluye datos básicos de identidad (no el perfil extendido de user-service).
+      responses:
+        "200":
+          description: Perfil del usuario autenticado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+              example:
+                id: "550e8400-e29b-41d4-a716-446655440000"
+                phone: "+593991234567"
+                email: "maria.garcia@example.com"
+                first_name: "María"
+                last_name: "García"
+                role: "CLIENT"
+                status: "ACTIVE"
+                avatar_url: "https://cdn.ruky.ec/avatars/550e8400.jpg"
+                language: "es"
+                created_at: "2026-05-01T10:30:00Z"
+                updated_at: "2026-05-06T14:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: El usuario del token ya no existe
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "El usuario del token no existe"
+                instance: "/api/v1/auth/me"
+
+# ───────────────────────────────────────────────────────────────
+# Events consumed (RabbitMQ exchange `user.events`, published by user-service;
+# plain JSON payload, camelCase):
+#   user.profile_updated    {userId, role, firstName?, lastName?, email?, avatarUrl?}
+#                           → syncs first_name / last_name / email (CLIENT/DRIVER only;
+#                             email never cleared; skipped if already used by another account)
+#   user.deletion_requested {userId, role, requestedAt, scheduledFor} → users.deletion_requested_at
+#   user.deletion_cancelled {userId, role}                            → deletion_requested_at = null
+#   user.anonymized         {userId, role} → identity wiped (name "Usuario eliminado #hash",
+#                             phone placeholder, email/password null, status DELETED),
+#                             refresh tokens revoked, Redis suspended:{userId} (24 h)
+# Events published (exchange `auth.events`): user.registered {userId, role, phone,
+#   registeredAt}, user.status_changed {userId, oldStatus, newStatus, changedBy, at}, ...
+# ───────────────────────────────────────────────────────────────
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    RegisterClientRequest:
+      type: object
+      required: [phone, first_name, last_name]
+      properties:
+        phone:
+          type: string
+          pattern: '^\+593\d{9}$'
+          description: "Teléfono en formato E.164 (Ecuador: +593XXXXXXXXX)"
+          example: "+593991234567"
+        email:
+          type: string
+          format: email
+          description: "Email opcional (recomendado para recuperación)"
+        first_name:
+          type: string
+          maxLength: 100
+          description: "Nombre de pila"
+        last_name:
+          type: string
+          maxLength: 100
+          description: "Apellido"
+
+    RegisterDriverRequest:
+      type: object
+      required: [phone, first_name, last_name, license_number]
+      properties:
+        phone:
+          type: string
+          pattern: '^\+593\d{9}$'
+          description: "Teléfono E.164"
+        email:
+          type: string
+          format: email
+        first_name:
+          type: string
+          maxLength: 100
+        last_name:
+          type: string
+          maxLength: 100
+        license_number:
+          type: string
+          maxLength: 30
+          description: "Número de licencia de conducir"
+
+    OtpRequestBody:
+      type: object
+      required: [phone, purpose]
+      properties:
+        phone:
+          type: string
+          pattern: '^\+593\d{9}$'
+        purpose:
+          type: string
+          enum: [REGISTRATION, LOGIN, PASSWORD_RESET]
+          description: "Propósito del OTP"
+
+    OtpVerifyBody:
+      type: object
+      required: [phone, code, purpose]
+      properties:
+        phone:
+          type: string
+          pattern: '^\+593\d{9}$'
+        code:
+          type: string
+          pattern: '^\d{6}$'
+          description: "Código OTP de 6 dígitos"
+        purpose:
+          type: string
+          enum: [REGISTRATION, LOGIN, PASSWORD_RESET]
+
+    LoginBody:
+      type: object
+      description: "Login por teléfono+OTP o email+contraseña"
+      properties:
+        phone:
+          type: string
+          pattern: '^\+593\d{9}$'
+          description: "Para login OTP (clientes/conductores)"
+        code:
+          type: string
+          pattern: '^\d{6}$'
+          description: "Código OTP"
+        email:
+          type: string
+          format: email
+          description: "Para login con contraseña (admin/support)"
+        password:
+          type: string
+          minLength: 8
+          description: "Contraseña (admin/support)"
+
+    RefreshBody:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          description: "Refresh token opaco obtenido en login o refresh anterior"
+
+    PasswordResetRequestBody:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          description: "Email asociado a la cuenta"
+
+    PasswordResetConfirmBody:
+      type: object
+      required: [token, new_password]
+      properties:
+        token:
+          type: string
+          description: "Token de restablecimiento recibido por email"
+        new_password:
+          type: string
+          minLength: 8
+          description: "Nueva contraseña (mín 8 chars, 1 mayúscula, 1 número, 1 símbolo)"
+
+    TwoFactorVerifyBody:
+      type: object
+      required: [totp]
+      properties:
+        totp:
+          type: string
+          pattern: '^\d{6}$'
+          description: "Código TOTP de 6 dígitos del autenticador"
+        temp_token:
+          type: string
+          description: "Token temporal obtenido en login con 2FA"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    RegisterResponse:
+      type: object
+      required: [user_id, otp_expires_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        otp_expires_at:
+          type: string
+          format: date-time
+          description: "Expiración del OTP enviado"
+
+    OtpResponse:
+      type: object
+      required: [otp_expires_at, phone_masked]
+      properties:
+        otp_expires_at:
+          type: string
+          format: date-time
+        phone_masked:
+          type: string
+          description: "Teléfono enmascarado (ej: ***4567)"
+
+    FaceChallenge:
+      type: object
+      properties:
+        challenge_id: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+        account_exists: { type: boolean }
+        face_enrolled: { type: boolean }
+    AuthTokens:
+      type: object
+      required: [access_token, refresh_token, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          description: "JWT RS256 — expiración 15 min"
+        refresh_token:
+          type: string
+          description: "Token opaco — expiración 30 días"
+        expires_in:
+          type: integer
+          description: "Segundos hasta expiración del access_token"
+          example: 900
+        user:
+          $ref: "#/components/schemas/UserSummary"
+
+    TwoFactorRequired:
+      type: object
+      required: [two_factor_required, temp_token]
+      properties:
+        two_factor_required:
+          type: boolean
+          const: true
+        temp_token:
+          type: string
+          description: "Token temporal para completar 2FA (expira en 5 min)"
+
+    TwoFactorSetup:
+      type: object
+      required: [secret, qr_code, backup_codes]
+      properties:
+        secret:
+          type: string
+          description: "Secreto TOTP base32 para el autenticador"
+        qr_code:
+          type: string
+          format: uri
+          description: "QR code en data URI (base64 PNG)"
+        backup_codes:
+          type: array
+          items:
+            type: string
+          description: "5 códigos de respaldo de un solo uso"
+
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    UserSummary:
+      type: object
+      description: "Resumen del usuario incluido en respuestas de autenticación"
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          type: string
+        email:
+          type: string
+          format: email
+        first_name:
+          type: string
+        last_name:
+          type: string
+        role:
+          type: string
+          enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+        status:
+          type: string
+          enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+        language:
+          type: string
+          example: "es"
+        created_at:
+          type: string
+          format: date-time
+
+    UserProfile:
+      type: object
+      description: "Perfil completo del usuario autenticado"
+      required: [id, phone, role, status, language, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        first_name:
+          type: string
+        last_name:
+          type: string
+        role:
+          type: string
+          enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+        status:
+          type: string
+          enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+        language:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: OTP_INVALID, PHONE_ALREADY_EXISTS)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/auth/..."
+            errors:
+              - field: phone
+                message: "Formato E.164 requerido (+593XXXXXXXXX)"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/auth/me"
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/auth/2fa/enable"
+
+    UnprocessableEntity:
+      description: "422 — Entidad no procesable"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNPROCESSABLE_ENTITY
+            title: Datos no procesables
+            status: 422
+            detail: "Los datos son sintácticamente correctos pero semánticamente inválidos"
+            instance: "/api/v1/auth/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/auth/..."

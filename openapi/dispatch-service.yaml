@@ -1,0 +1,2142 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Dispatch Service API
+  version: 1.0.0
+  description: |
+    Servicio de despacho para viajes privados bajo demanda (Phase 2).
+    Gestiona la solicitud, cotización, y asignación de conductores para viajes punto a punto.
+    Go/Fiber — Puerto 3008.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3008
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: ImplementedV1
+    description: |
+      Contrato servido hoy por dispatch-service (snake_case). Las rutas plurales
+      /dispatch/requests/* y /dispatch/offers/{id}/accept|reject documentadas abajo son de
+      diseño y NO están implementadas; el flujo del conductor usa /dispatch/trips/{id}/*.
+  - name: DispatchRequests
+    description: Solicitud, consulta y operaciones de viajes on-demand (cliente y conductor)
+  - name: DispatchOffers
+    description: Ofertas de viaje enviadas a conductores candidatos
+  - name: WebSocket
+    description: Actualizaciones en tiempo real del estado del dispatch
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Dispatch Requests ─────────────────────────────────────
+  /api/v1/dispatch/requests:
+    post:
+      operationId: createDispatchRequest
+      tags: [DispatchRequests]
+      summary: Crear solicitud de viaje on-demand
+      description: |
+        Crea una solicitud de viaje y comienza la búsqueda de conductores disponibles.
+        Requiere header Idempotency-Key para evitar duplicados.
+        Solo usuarios con rol CLIENT.
+        Errores de negocio: ORIGIN_OUTSIDE_ZONE, DESTINATION_OUTSIDE_ZONE, FARE_EXPIRED,
+        CATEGORY_NOT_FOUND, NO_DRIVERS_IN_AREA, PAYMENT_METHOD_INVALID.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "Clave de idempotencia (UUID v4) para evitar solicitudes duplicadas"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDispatchRequestBody"
+            example:
+              origin:
+                latitude: -0.1807
+                longitude: -78.4678
+                address: "Av. Amazonas N36-152, Quito"
+              destination:
+                latitude: -0.2295
+                longitude: -78.5243
+                address: "Av. 6 de Diciembre N34-11, Quito"
+              category_id: "c0000000-0000-4000-8000-000000000001"
+              fare_quote_id: "q0000000-0000-4000-8000-000000000001"
+              payment_method_id: "pm000000-0000-4000-8000-000000000001"
+              passenger_count: 2
+      responses:
+        "201":
+          description: Solicitud creada — búsqueda de conductores iniciada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateDispatchRequestResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                status: "SEARCHING"
+                estimated_pickup_minutes: 5
+                fare_quote:
+                  total: 4.7500
+                  currency: "USD"
+                created_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Solicitud duplicada (idempotency key ya procesada) o cotización ya usada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: FARE_EXPIRED
+                title: Cotización expirada
+                status: 409
+                detail: "La cotización seleccionada ha expirado. Solicita una nueva"
+                instance: "/api/v1/dispatch/requests"
+        "422":
+          description: Error de negocio (zona, categoría, método de pago)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                origin_outside:
+                  summary: Origen fuera de zona de cobertura
+                  value:
+                    type: ORIGIN_OUTSIDE_ZONE
+                    title: Origen fuera de zona
+                    status: 422
+                    detail: "El punto de origen no está dentro de una zona de cobertura activa"
+                    instance: "/api/v1/dispatch/requests"
+                destination_outside:
+                  summary: Destino fuera de zona de cobertura
+                  value:
+                    type: DESTINATION_OUTSIDE_ZONE
+                    title: Destino fuera de zona
+                    status: 422
+                    detail: "El punto de destino no está dentro de una zona de cobertura activa"
+                    instance: "/api/v1/dispatch/requests"
+                category_not_found:
+                  summary: Categoría de servicio no encontrada
+                  value:
+                    type: CATEGORY_NOT_FOUND
+                    title: Categoría no encontrada
+                    status: 422
+                    detail: "La categoría de servicio seleccionada no existe o no está activa"
+                    instance: "/api/v1/dispatch/requests"
+                no_drivers:
+                  summary: Sin conductores disponibles en la zona
+                  value:
+                    type: NO_DRIVERS_IN_AREA
+                    title: Sin conductores disponibles
+                    status: 422
+                    detail: "No hay conductores disponibles en tu zona en este momento"
+                    instance: "/api/v1/dispatch/requests"
+                payment_invalid:
+                  summary: Método de pago inválido
+                  value:
+                    type: PAYMENT_METHOD_INVALID
+                    title: Método de pago inválido
+                    status: 422
+                    detail: "El método de pago seleccionado no es válido o no está activo"
+                    instance: "/api/v1/dispatch/requests"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/dispatch/requests/{id}:
+    get:
+      operationId: getDispatchRequest
+      tags: [DispatchRequests]
+      summary: Obtener estado de solicitud de viaje
+      description: |
+        Retorna el detalle completo de una solicitud de viaje incluyendo estado actual,
+        información del conductor asignado (si aplica) y ETA.
+        Accesible por el cliente que creó la solicitud o el conductor asignado.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Detalle de la solicitud de viaje
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRequest"
+              example:
+                id: "dr000000-0000-4000-8000-000000000001"
+                quote_id: "q0000000-0000-4000-8000-000000000001"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                status: "DRIVER_ASSIGNED"
+                origin:
+                  latitude: -0.1807
+                  longitude: -78.4678
+                  address: "Av. Amazonas N36-152, Quito"
+                destination:
+                  latitude: -0.2295
+                  longitude: -78.5243
+                  address: "Av. 6 de Diciembre N34-11, Quito"
+                category_id: "c0000000-0000-4000-8000-000000000001"
+                passenger_count: 2
+                payment_method_id: "pm000000-0000-4000-8000-000000000001"
+                fare_quote:
+                  total: 4.7500
+                  currency: "USD"
+                  surge_multiplier: 1.0000
+                driver:
+                  id: "660e8400-e29b-41d4-a716-446655440001"
+                  first_name: "Carlos"
+                  last_name: "López"
+                  phone: "+593992345678"
+                  avatar_url: "https://cdn.ruky.ec/avatars/660e8400.jpg"
+                  vehicle:
+                    plate: "PBX-1234"
+                    brand: "Toyota"
+                    model: "Corolla"
+                    color: "Blanco"
+                    year: 2022
+                  rating: 4.85
+                eta_minutes: 4
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:00:30Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/requests/{id}"
+
+  /api/v1/dispatch/requests/me:
+    get:
+      operationId: listMyDispatchRequests
+      tags: [DispatchRequests]
+      summary: Listar mis solicitudes de viaje
+      description: |
+        Retorna las solicitudes de viaje del cliente autenticado.
+        Paginación por cursor. Solo usuarios con rol CLIENT.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+          description: "Filtrar por estado"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: "Fecha inicio (ISO 8601)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: "Fecha fin (ISO 8601)"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista de solicitudes de viaje del cliente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRequestListResponse"
+              example:
+                data:
+                  - id: "dr000000-0000-4000-8000-000000000001"
+                    status: "COMPLETED"
+                    origin:
+                      latitude: -0.1807
+                      longitude: -78.4678
+                      address: "Av. Amazonas N36-152, Quito"
+                    destination:
+                      latitude: -0.2295
+                      longitude: -78.5243
+                      address: "Av. 6 de Diciembre N34-11, Quito"
+                    fare_quote:
+                      total: 4.7500
+                      currency: "USD"
+                    created_at: "2026-05-06T15:00:00Z"
+                cursor: "eyJpZCI6ImRyMDAwMDAw..."
+                has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/dispatch/requests/{id}/cancel:
+    post:
+      operationId: cancelDispatchRequest
+      tags: [DispatchRequests]
+      summary: Cancelar solicitud de viaje
+      description: |
+        Cancela una solicitud de viaje. Solo permitido si el estado es SEARCHING o
+        DRIVER_ASSIGNED (antes del pickup). Solo el cliente creador puede cancelar.
+        Errores de negocio: REQUEST_NOT_FOUND, CANCELLATION_NOT_ALLOWED, REQUEST_ALREADY_CANCELLED.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelRequestBody"
+            example:
+              reason: "Ya no necesito el viaje"
+      responses:
+        "200":
+          description: Solicitud cancelada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRequestStatusResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                status: "CANCELLED"
+                cancelled_at: "2026-05-06T15:01:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/requests/{id}/cancel"
+        "409":
+          description: Cancelación no permitida o ya cancelada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                not_allowed:
+                  summary: Viaje en progreso
+                  value:
+                    type: CANCELLATION_NOT_ALLOWED
+                    title: Cancelación no permitida
+                    status: 409
+                    detail: "No se puede cancelar un viaje en progreso"
+                    instance: "/api/v1/dispatch/requests/{id}/cancel"
+                already_cancelled:
+                  summary: Ya cancelada
+                  value:
+                    type: REQUEST_ALREADY_CANCELLED
+                    title: Solicitud ya cancelada
+                    status: 409
+                    detail: "Esta solicitud ya fue cancelada anteriormente"
+                    instance: "/api/v1/dispatch/requests/{id}/cancel"
+
+  # ─── Trip Operations ───────────────────────────────────────
+  /api/v1/dispatch/requests/{id}/arrived:
+    post:
+      operationId: driverArrived
+      tags: [DispatchRequests]
+      summary: Conductor llegó al punto de recogida
+      description: |
+        El conductor notifica que ha llegado al punto de recogida.
+        Cambia el estado a DRIVER_ARRIVED. Solo el conductor asignado puede ejecutar.
+        Errores de negocio: NOT_ASSIGNED_DRIVER, INVALID_STATUS.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Llegada registrada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRequestStatusResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                status: "DRIVER_ARRIVED"
+                arrived_at: "2026-05-06T15:05:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: No es el conductor asignado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NOT_ASSIGNED_DRIVER
+                title: No es el conductor asignado
+                status: 403
+                detail: "Solo el conductor asignado puede realizar esta operación"
+                instance: "/api/v1/dispatch/requests/{id}/arrived"
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/requests/{id}/arrived"
+        "409":
+          description: Estado inválido para esta operación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_STATUS
+                title: Estado inválido
+                status: 409
+                detail: "La solicitud no está en un estado válido para registrar llegada"
+                instance: "/api/v1/dispatch/requests/{id}/arrived"
+
+  /api/v1/dispatch/requests/{id}/start:
+    post:
+      operationId: startTrip
+      tags: [DispatchRequests]
+      summary: Iniciar viaje
+      description: |
+        El conductor inicia el viaje después de verificar el OTP del pasajero.
+        El pasajero debe proporcionar su código OTP de 4 dígitos al conductor.
+        Cambia el estado a IN_PROGRESS. Solo el conductor asignado puede ejecutar.
+        Errores de negocio: NOT_ASSIGNED_DRIVER, INVALID_OTP, NOT_AT_PICKUP_LOCATION, INVALID_STATUS.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartTripBody"
+            example:
+              otp_code: "4829"
+      responses:
+        "200":
+          description: Viaje iniciado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRequestStatusResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                status: "IN_PROGRESS"
+                started_at: "2026-05-06T15:06:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: No es el conductor asignado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NOT_ASSIGNED_DRIVER
+                title: No es el conductor asignado
+                status: 403
+                detail: "Solo el conductor asignado puede realizar esta operación"
+                instance: "/api/v1/dispatch/requests/{id}/start"
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/requests/{id}/start"
+        "409":
+          description: Estado inválido para esta operación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_STATUS
+                title: Estado inválido
+                status: 409
+                detail: "La solicitud no está en un estado válido para iniciar el viaje"
+                instance: "/api/v1/dispatch/requests/{id}/start"
+        "422":
+          description: OTP inválido o ubicación incorrecta
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalid_otp:
+                  summary: Código OTP incorrecto
+                  value:
+                    type: INVALID_OTP
+                    title: Código OTP inválido
+                    status: 422
+                    detail: "El código OTP proporcionado no es correcto"
+                    instance: "/api/v1/dispatch/requests/{id}/start"
+                not_at_pickup:
+                  summary: Conductor no está en el punto de recogida
+                  value:
+                    type: NOT_AT_PICKUP_LOCATION
+                    title: No está en el punto de recogida
+                    status: 422
+                    detail: "El conductor no se encuentra en el punto de recogida"
+                    instance: "/api/v1/dispatch/requests/{id}/start"
+
+  /api/v1/dispatch/requests/{id}/complete:
+    post:
+      operationId: completeTrip
+      tags: [DispatchRequests]
+      summary: Completar viaje
+      description: |
+        El conductor marca el viaje como completado al llegar al destino.
+        Dispara la reconciliación de tarifa y el proceso de cobro.
+        Cambia el estado a COMPLETED. Solo el conductor asignado puede ejecutar.
+        Errores de negocio: NOT_ASSIGNED_DRIVER, TRIP_NOT_IN_PROGRESS, INVALID_STATUS.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Viaje completado — reconciliación de tarifa iniciada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompleteTripResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                status: "COMPLETED"
+                final_fare: 4.7500
+                currency: "USD"
+                completed_at: "2026-05-06T15:25:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: No es el conductor asignado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NOT_ASSIGNED_DRIVER
+                title: No es el conductor asignado
+                status: 403
+                detail: "Solo el conductor asignado puede realizar esta operación"
+                instance: "/api/v1/dispatch/requests/{id}/complete"
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/requests/{id}/complete"
+        "409":
+          description: Viaje no está en progreso
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_IN_PROGRESS
+                title: Viaje no está en progreso
+                status: 409
+                detail: "El viaje no está en estado IN_PROGRESS para ser completado"
+                instance: "/api/v1/dispatch/requests/{id}/complete"
+
+  # ─── Dispatch Offers ───────────────────────────────────────
+  /api/v1/dispatch/offers/me:
+    get:
+      operationId: v1GetMyOffers
+      tags: [ImplementedV1]
+      summary: Ofertas pendientes del conductor (la app la consulta cada 3 s)
+      description: |
+        Ofertas PENDING no vencidas de carreras en SEARCHING para el conductor autenticado
+        (rol DRIVER). Mismo formato que el payload del evento `dispatch.new_offer`, así la app
+        no depende del push. Kong: ruta `dispatch-driver-poll`, 120/min por token.
+        Cada oferta dura 30 s; si vence sin respuesta el conductor puede recibirla de nuevo.
+      responses:
+        "200":
+          description: Ofertas pendientes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        offer_id: { type: string, format: uuid }
+                        request_id: { type: string, format: uuid }
+                        pickup_address: { type: string }
+                        dest_address: { type: string }
+                        pickup_lat: { type: number }
+                        pickup_lng: { type: number }
+                        dest_lat: { type: number }
+                        dest_lng: { type: number }
+                        estimated_fare: { type: number, example: 7.53 }
+                        currency: { type: string, example: USD }
+                        distance_km: { type: number }
+                        pickup_eta_seconds: { type: integer }
+                        expires_at: { type: string, format: date-time }
+                        scheduled_at: { type: string, format: date-time, nullable: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/dispatch/offers/{id}/accept:
+    post:
+      operationId: acceptDispatchOffer
+      tags: [DispatchOffers]
+      summary: Aceptar oferta de viaje
+      description: |
+        El conductor acepta la oferta de viaje asignada.
+        Retorna los datos completos del viaje y URL de navegación.
+        La oferta expira 15 segundos después de ser enviada.
+        Errores de negocio: OFFER_NOT_FOUND, OFFER_EXPIRED, OFFER_ALREADY_RESPONDED.
+      parameters:
+        - $ref: "#/components/parameters/DispatchOfferId"
+      responses:
+        "200":
+          description: Oferta aceptada — viaje asignado al conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptOfferResponse"
+              example:
+                request_id: "dr000000-0000-4000-8000-000000000001"
+                pickup:
+                  latitude: -0.1807
+                  longitude: -78.4678
+                  address: "Av. Amazonas N36-152, Quito"
+                destination:
+                  latitude: -0.2295
+                  longitude: -78.5243
+                  address: "Av. 6 de Diciembre N34-11, Quito"
+                passenger_count: 2
+                fare_total: 4.7500
+                navigation_url: "https://maps.google.com/?daddr=-0.1807,-78.4678"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Oferta no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: OFFER_NOT_FOUND
+                title: Oferta no encontrada
+                status: 404
+                detail: "La oferta de viaje indicada no existe"
+                instance: "/api/v1/dispatch/offers/{id}/accept"
+        "409":
+          description: Oferta expirada o ya respondida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                expired:
+                  summary: Oferta expirada (15s timeout)
+                  value:
+                    type: OFFER_EXPIRED
+                    title: Oferta expirada
+                    status: 409
+                    detail: "La oferta ha expirado. El tiempo límite de 15 segundos fue superado"
+                    instance: "/api/v1/dispatch/offers/{id}/accept"
+                already_responded:
+                  summary: Oferta ya respondida
+                  value:
+                    type: OFFER_ALREADY_RESPONDED
+                    title: Oferta ya respondida
+                    status: 409
+                    detail: "Ya se ha respondido a esta oferta anteriormente"
+                    instance: "/api/v1/dispatch/offers/{id}/accept"
+
+  /api/v1/dispatch/offers/{id}/reject:
+    post:
+      operationId: rejectDispatchOffer
+      tags: [DispatchOffers]
+      summary: Rechazar oferta de viaje
+      description: |
+        El conductor rechaza la oferta de viaje. Dispara la selección del siguiente conductor.
+        La oferta expira 15 segundos después de ser enviada.
+        Errores de negocio: OFFER_NOT_FOUND, OFFER_EXPIRED, OFFER_ALREADY_RESPONDED.
+      parameters:
+        - $ref: "#/components/parameters/DispatchOfferId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RejectOfferBody"
+            example:
+              reason: "Destino muy lejos"
+      responses:
+        "200":
+          description: Oferta rechazada — siguiente conductor será seleccionado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+              example:
+                message: "Oferta rechazada correctamente"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Oferta no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: OFFER_NOT_FOUND
+                title: Oferta no encontrada
+                status: 404
+                detail: "La oferta de viaje indicada no existe"
+                instance: "/api/v1/dispatch/offers/{id}/reject"
+        "409":
+          description: Oferta expirada o ya respondida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                expired:
+                  summary: Oferta expirada (15s timeout)
+                  value:
+                    type: OFFER_EXPIRED
+                    title: Oferta expirada
+                    status: 409
+                    detail: "La oferta ha expirado. El tiempo límite de 15 segundos fue superado"
+                    instance: "/api/v1/dispatch/offers/{id}/reject"
+                already_responded:
+                  summary: Oferta ya respondida
+                  value:
+                    type: OFFER_ALREADY_RESPONDED
+                    title: Oferta ya respondida
+                    status: 409
+                    detail: "Ya se ha respondido a esta oferta anteriormente"
+                    instance: "/api/v1/dispatch/offers/{id}/reject"
+
+  # ─── WebSocket ─────────────────────────────────────────────
+  /api/v1/dispatch/ws/status/{request_id}:
+    get:
+      operationId: wsDispatchStatus
+      tags: [WebSocket]
+      summary: WebSocket — Actualizaciones en tiempo real del dispatch
+      description: |
+        Conexión WebSocket para recibir actualizaciones en tiempo real del estado
+        de una solicitud de viaje. Dirigido al cliente (CLIENT).
+
+        **Protocolo:** WebSocket (wss:// en producción, ws:// en desarrollo).
+        **Autenticación:** Token JWT enviado como query parameter `token`.
+
+        **Ejemplo de conexión:**
+        ```
+        ws://localhost:3008/api/v1/dispatch/ws/status/{request_id}?token=eyJhbG...
+        ```
+
+        **Eventos enviados por el servidor:**
+
+        | Evento             | Descripción                                      |
+        |--------------------|--------------------------------------------------|
+        | STATUS_CHANGE      | Cambio de estado del dispatch request             |
+        | DRIVER_ASSIGNED    | Conductor asignado al viaje                       |
+        | DRIVER_LOCATION    | Ubicación actual del conductor (durante approach) |
+        | ETA_UPDATE         | Actualización del tiempo estimado de llegada      |
+
+        **Flujo de estados:**
+        ```
+        SEARCHING → DRIVER_ASSIGNED → DRIVER_EN_ROUTE → DRIVER_ARRIVED → IN_PROGRESS → COMPLETED
+                  ↘ NO_DRIVER_FOUND
+                                     ↘ DRIVER_CANCELLED
+        SEARCHING → CANCELLED (por cliente)
+        DRIVER_ASSIGNED → CANCELLED (por cliente, antes de pickup)
+        ```
+
+        **Formato de mensajes (JSON):**
+        ```json
+        {
+          "event": "STATUS_CHANGE",
+          "data": { "status": "DRIVER_EN_ROUTE", "request_id": "..." },
+          "timestamp": "2026-05-06T15:00:30Z"
+        }
+        ```
+
+        La conexión se cierra automáticamente al alcanzar un estado terminal
+        (COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED).
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID de la solicitud de viaje"
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          description: "JWT access token para autenticación WebSocket"
+      responses:
+        "101":
+          description: Switching Protocols — conexión WebSocket establecida
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WsMessage"
+              examples:
+                status_change:
+                  summary: Cambio de estado
+                  value:
+                    event: "STATUS_CHANGE"
+                    data:
+                      request_id: "dr000000-0000-4000-8000-000000000001"
+                      status: "DRIVER_EN_ROUTE"
+                    timestamp: "2026-05-06T15:00:30Z"
+                driver_assigned:
+                  summary: Conductor asignado
+                  value:
+                    event: "DRIVER_ASSIGNED"
+                    data:
+                      request_id: "dr000000-0000-4000-8000-000000000001"
+                      driver:
+                        id: "660e8400-e29b-41d4-a716-446655440001"
+                        first_name: "Carlos"
+                        last_name: "López"
+                        phone: "+593992345678"
+                        avatar_url: "https://cdn.ruky.ec/avatars/660e8400.jpg"
+                        vehicle:
+                          plate: "PBX-1234"
+                          brand: "Toyota"
+                          model: "Corolla"
+                          color: "Blanco"
+                          year: 2022
+                        rating: 4.85
+                      eta_minutes: 5
+                    timestamp: "2026-05-06T15:00:15Z"
+                driver_location:
+                  summary: Ubicación del conductor
+                  value:
+                    event: "DRIVER_LOCATION"
+                    data:
+                      request_id: "dr000000-0000-4000-8000-000000000001"
+                      location:
+                        latitude: -0.1850
+                        longitude: -78.4700
+                      heading: 45.5
+                    timestamp: "2026-05-06T15:02:00Z"
+                eta_update:
+                  summary: Actualización de ETA
+                  value:
+                    event: "ETA_UPDATE"
+                    data:
+                      request_id: "dr000000-0000-4000-8000-000000000001"
+                      eta_minutes: 3
+                    timestamp: "2026-05-06T15:02:30Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Solicitud no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REQUEST_NOT_FOUND
+                title: Solicitud no encontrada
+                status: 404
+                detail: "La solicitud de viaje indicada no existe"
+                instance: "/api/v1/dispatch/ws/status/{request_id}"
+
+  # ═══════════════════════════════════════════════════════════════
+  # IMPLEMENTED v1 CONTRACT (served by dispatch-service today)
+  # Request/response bodies are snake_case. Errors: RFC 7807 (Error).
+  # ═══════════════════════════════════════════════════════════════
+  /api/v1/dispatch/quote:
+    post:
+      operationId: v1CreateQuote
+      tags: [ImplementedV1]
+      summary: Cotizar viaje privado (tarifa cerrada, expira en 90 s)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [origin_lat, origin_lng, dest_lat, dest_lng]
+              properties:
+                origin_lat: { type: number }
+                origin_lng: { type: number }
+                dest_lat: { type: number }
+                dest_lng: { type: number }
+                category_id: { type: string, format: uuid }
+                scheduled_at:
+                  type: string
+                  format: date-time
+                  description: Carrera programada (30 min – 7 días); tarifa a la hora de recogida
+      responses:
+        "201":
+          description: |
+            Cotización creada. Sin conductores cerca **no** se rechaza: `drivers_nearby` = 0 y la
+            carrera, si se confirma, busca durante `search_window_minutes` con radio 5→10→15 km.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quote_id: { type: string, format: uuid }
+                  pickup_eta_seconds: { type: integer }
+                  trip_duration_seconds: { type: integer }
+                  distance_km: { type: number }
+                  fare: { type: string, description: "Decimal serializado como string, ej. \"7.4\"" }
+                  currency: { type: string, example: USD }
+                  surge_multiplier: { type: string }
+                  breakdown:
+                    type: object
+                    description: "base_fare, per_km_charge, per_min_charge, surge_charge, night_surcharge, airport_fee, platform_fee (decimales como string)"
+                  expires_at: { type: string, format: date-time }
+                  scheduled_at: { type: string, format: date-time, nullable: true }
+                  drivers_nearby:
+                    type: integer
+                    description: Conductores en línea cerca del punto de recogida (radio máx. 15 km)
+                  search_window_minutes:
+                    type: integer
+                    description: Parámetro DISPATCH_SEARCH_WINDOW_MINUTES (panel, 1–30, por defecto 5)
+        "400": { description: INVALID_SCHEDULE }
+
+  /api/v1/dispatch/request:
+    post:
+      operationId: v1CreateRequest
+      tags: [ImplementedV1]
+      summary: Confirmar cotización y buscar conductor (CLIENT)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quote_id, origin_address, dest_address]
+              properties:
+                quote_id: { type: string, format: uuid }
+                origin_address: { type: string, maxLength: 500 }
+                dest_address: { type: string, maxLength: 500 }
+                payment_method_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Solicitud creada (SEARCHING); el despacho corre en segundo plano
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  request_id: { type: string, format: uuid }
+                  status: { type: string, example: SEARCHING }
+                  created_at: { type: string, format: date-time }
+        "403": { description: "FORBIDDEN — la cotización es de otro usuario" }
+        "410": { description: QUOTE_EXPIRED }
+        "422": { description: "IDEMPOTENCY_CONFLICT" }
+
+  /api/v1/dispatch/request/{id}:
+    get:
+      operationId: v1GetRequest
+      tags: [ImplementedV1]
+      summary: Detalle de la solicitud (pasajero, conductor asignado, conductor con oferta viva, ADMIN/SUPER_ADMIN/SUPPORT/SERVICE)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Detalle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1RequestDetail"
+        "403": { description: FORBIDDEN }
+        "404": { description: REQUEST_NOT_FOUND }
+
+  /api/v1/dispatch/request/{id}/cancel:
+    post:
+      operationId: v1CancelRequest
+      tags: [ImplementedV1]
+      summary: Cancelación por el pasajero
+      description: |
+        SEARCHING → CANCELLED sin cargo; ASSIGNED → CANCELLED con cargo (30% de la tarifa).
+        DRIVER_ARRIVED / ON_TRIP → 409 CANCELLATION_NOT_ALLOWED. Emite `dispatch.cancelled`.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/V1CancelBody"
+      responses:
+        "200":
+          description: Cancelada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  request_id: { type: string, format: uuid }
+                  status: { type: string, example: CANCELLED }
+                  cancellation_fee: { type: number, example: 2.22 }
+                  currency: { type: string, example: USD }
+                  reason: { type: string, example: user_requested }
+        "403": { description: FORBIDDEN }
+        "409": { description: "CANCELLATION_NOT_ALLOWED / INVALID_STATUS" }
+
+  /api/v1/dispatch/request/{id}/change-destination:
+    post:
+      operationId: v1ChangeDestination
+      tags: [ImplementedV1]
+      summary: Cotizar cambio de destino (ASSIGNED, DRIVER_ARRIVED, ON_TRIP)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_dest_lat, new_dest_lng, new_dest_address]
+              properties:
+                new_dest_lat: { type: number }
+                new_dest_lng: { type: number }
+                new_dest_address: { type: string }
+      responses:
+        "200":
+          description: Vista previa (confirmar en 60 s)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  change_id: { type: string, format: uuid }
+                  request_id: { type: string, format: uuid }
+                  delta_fare: { type: number }
+                  new_total: { type: number }
+                  currency: { type: string }
+                  new_distance_km: { type: number }
+                  new_duration_seconds: { type: integer }
+                  new_dest_lat: { type: number }
+                  new_dest_lng: { type: number }
+                  new_dest_address: { type: string }
+                  expires_at: { type: string, format: date-time }
+
+  /api/v1/dispatch/request/{id}/change-destination/confirm:
+    post:
+      operationId: v1ConfirmChangeDestination
+      tags: [ImplementedV1]
+      summary: Confirmar cambio de destino (persiste destino y nueva tarifa cerrada)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [change_id]
+              properties:
+                change_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Confirmado; WS `DESTINATION_CHANGED`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  request_id: { type: string }
+                  change_id: { type: string }
+                  status: { type: string, example: confirmed }
+        "404": { description: CHANGE_NOT_FOUND }
+        "410": { description: CHANGE_EXPIRED }
+
+  /api/v1/dispatch/offers/{id}/respond:
+    post:
+      operationId: v1RespondOffer
+      tags: [ImplementedV1]
+      summary: Aceptar / rechazar oferta (rol DRIVER)
+      description: |
+        Aceptar asigna el viaje de forma atómica (SEARCHING → ASSIGNED), emite
+        `dispatch.driver_assigned` y WS `DRIVER_ACCEPTED`. Reintentos idempotentes.
+      parameters:
+        - $ref: "#/components/parameters/DispatchOfferId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accepted]
+              properties:
+                accepted: { type: boolean }
+      responses:
+        "200":
+          description: Respuesta registrada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  offer_id: { type: string }
+                  status: { type: string, enum: [accepted, rejected] }
+        "403": { description: "FORBIDDEN — oferta de otro conductor / rol no DRIVER" }
+        "409": { description: "REQUEST_NOT_AVAILABLE (cancelada/tomada), DRIVER_BUSY, INVALID_STATUS" }
+        "410": { description: OFFER_EXPIRED }
+
+  /api/v1/dispatch/trips/active:
+    get:
+      operationId: v1GetActiveTrip
+      tags: [ImplementedV1]
+      summary: Carrera privada en curso del conductor (ASSIGNED, DRIVER_ARRIVED u ON_TRIP)
+      responses:
+        "200":
+          description: "`{trip: V1RequestDetail}` o `{trip: null}`"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  trip:
+                    nullable: true
+                    allOf: [{ $ref: "#/components/schemas/V1RequestDetail" }]
+
+  /api/v1/dispatch/scheduled/available:
+    get:
+      operationId: v1ListAvailableScheduled
+      tags: [ImplementedV1]
+      summary: Carreras programadas que nadie tomó (recogida > ahora + 15 min), rol DRIVER
+      responses:
+        "200":
+          description: "`{items: V1RequestDetail[], total, page, limit}`"
+
+  /api/v1/dispatch/scheduled/me:
+    get:
+      operationId: v1ListMyScheduled
+      tags: [ImplementedV1]
+      summary: Carreras programadas que tomó el conductor (aún SCHEDULED)
+      responses:
+        "200":
+          description: "`{items: V1RequestDetail[], total, page, limit}`"
+
+  /api/v1/dispatch/scheduled/{id}/reserve:
+    post:
+      operationId: v1ReserveScheduled
+      tags: [ImplementedV1]
+      summary: Tomar una carrera programada (se le asigna directo al activarse)
+      description: |
+        Requiere cuenta habilitada (user-service: activa, KYC aprobado, suscripción al día, sin
+        bloqueo). Hasta 15 min antes de la recogida; sin otra tomada a ±90 min. Idempotente para
+        el mismo conductor. Emite `dispatch.scheduled_reserved` (push al pasajero).
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Carrera tomada
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1RequestDetail" }
+        "403": { description: DRIVER_ACCESS_BLOCKED (detail = mensaje del administrador) }
+        "404": { description: REQUEST_NOT_FOUND }
+        "409": { description: "SCHEDULED_NOT_AVAILABLE | SCHEDULED_TOO_LATE | SCHEDULED_CONFLICT" }
+    delete:
+      operationId: v1ReleaseScheduled
+      tags: [ImplementedV1]
+      summary: Liberar una carrera programada tomada (hasta 15 min antes)
+      description: Emite `dispatch.scheduled_released` (push al pasajero).
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "204": { description: Liberada }
+        "403": { description: NOT_RESERVED_BY_DRIVER }
+        "409": { description: "INVALID_STATUS | SCHEDULED_TOO_LATE" }
+
+  /api/v1/dispatch/trips/{id}:
+    get:
+      operationId: v1GetTrip
+      tags: [ImplementedV1]
+      summary: Viaje privado del conductor (rol DRIVER; asignado o con oferta viva)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Detalle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1RequestDetail"
+        "403": { description: FORBIDDEN }
+        "404": { description: REQUEST_NOT_FOUND }
+
+  /api/v1/dispatch/trips/{id}/arrive:
+    post:
+      operationId: v1TripArrive
+      tags: [ImplementedV1]
+      summary: Conductor llegó al punto de recogida (ASSIGNED → DRIVER_ARRIVED)
+      description: Emite `dispatch.driver_arrived` y WS `DRIVER_ARRIVED`. Idempotente.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Viaje actualizado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1RequestDetail" }
+        "403": { description: NOT_ASSIGNED_DRIVER }
+        "404": { description: REQUEST_NOT_FOUND }
+        "409": { description: INVALID_STATUS }
+
+  /api/v1/dispatch/trips/{id}/start:
+    post:
+      operationId: v1TripStart
+      tags: [ImplementedV1]
+      summary: Pasajero a bordo (DRIVER_ARRIVED → ON_TRIP)
+      description: Emite `dispatch.trip_started` y WS `ON_TRIP`. Idempotente. (Verificación OTP aún no implementada.)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Viaje actualizado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1RequestDetail" }
+        "403": { description: NOT_ASSIGNED_DRIVER }
+        "409": { description: INVALID_STATUS }
+
+  /api/v1/dispatch/trips/{id}/complete:
+    post:
+      operationId: v1TripComplete
+      tags: [ImplementedV1]
+      summary: Finalizar viaje (ON_TRIP → COMPLETED)
+      description: |
+        Tarifa final según ADR-008 (tarifa cerrada): `final_fare` = tarifa cotizada, o el
+        total recotizado si el pasajero confirmó un cambio de destino. La distancia/tiempo
+        real no la modifican. Emite `dispatch.completed` y WS `COMPLETED`. Idempotente.
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Viaje completado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1RequestDetail" }
+        "403": { description: NOT_ASSIGNED_DRIVER }
+        "409": { description: INVALID_STATUS }
+
+  /api/v1/dispatch/trips/{id}/cancel:
+    post:
+      operationId: v1TripCancel
+      tags: [ImplementedV1]
+      summary: Cancelación por el conductor
+      description: |
+        - ASSIGNED → SEARCHING: el conductor desiste; su oferta queda REJECTED/DRIVER_CANCELLED,
+          se relanza el despacho. Emite `dispatch.driver_cancelled`, WS `DRIVER_CANCELLED`. Sin cargo al pasajero.
+        - DRIVER_ARRIVED → CANCELLED (no-show): solo tras 300 s de espera desde `arrived_at`;
+          cargo 50% de la tarifa. Emite `dispatch.cancelled` (`no_show: true`), WS `CANCELLED`.
+        - ON_TRIP → 409 CANCELLATION_NOT_ALLOWED (solo ADMIN por emergencia).
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/V1CancelBody"
+      responses:
+        "200":
+          description: Viaje actualizado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1RequestDetail" }
+        "403": { description: NOT_ASSIGNED_DRIVER }
+        "409": { description: "CANCELLATION_NOT_ALLOWED / INVALID_STATUS" }
+        "422": { description: NO_SHOW_WAIT_NOT_MET }
+
+  /api/v1/dispatch/admin/metrics:
+    get:
+      operationId: v1AdminMetrics
+      tags: [ImplementedV1]
+      summary: KPIs de viajes privados (roles ADMIN, SUPER_ADMIN, SUPPORT, SERVICE)
+      description: |
+        - activeTrips: solicitudes en ASSIGNED + DRIVER_ARRIVED + ON_TRIP (ahora).
+        - avgPickupEtaSeconds: promedio de pickup_eta_seconds de ofertas ACCEPTED en las últimas 24 h (redondeado).
+        - acceptanceRate: ACCEPTED / (ACCEPTED + REJECTED + EXPIRED) ofertas de las últimas 24 h (0..1, 4 decimales).
+        - cancellationRate: CANCELLED / (COMPLETED + CANCELLED) solicitudes terminadas en las últimas 24 h (0..1).
+        Tokens SERVICE pueden tener `sub` no-UUID (ej. "admin-bff").
+      responses:
+        "200":
+          description: KPIs
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1AdminMetrics" }
+              example: { activeTrips: 3, avgPickupEtaSeconds: 300, acceptanceRate: 0.5, cancellationRate: 0.5 }
+        "401": { description: UNAUTHORIZED }
+        "403": { description: "FORBIDDEN — rol no permitido" }
+
+  /api/v1/dispatch/admin/requests:
+    get:
+      operationId: v1AdminListRequests
+      tags: [ImplementedV1]
+      summary: Listado de solicitudes, más recientes primero (roles ADMIN, SUPER_ADMIN, SUPPORT, SERVICE)
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 }, description: "Valores > 100 se limitan a 100" }
+        - name: status
+          in: query
+          schema: { type: string, example: "ASSIGNED,ON_TRIP" }
+          description: "Lista separada por comas (SEARCHING, ASSIGNED, DRIVER_ARRIVED, ON_TRIP, COMPLETED, CANCELLED); case-insensitive"
+      responses:
+        "200":
+          description: Página
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/V1AdminRequestItem" } }
+                  total: { type: integer }
+                  page: { type: integer }
+                  limit: { type: integer }
+        "400": { description: INVALID_STATUS_FILTER }
+        "403": { description: FORBIDDEN }
+
+  /api/v1/dispatch/admin/requests/{id}:
+    get:
+      operationId: v1AdminGetRequest
+      tags: [ImplementedV1]
+      summary: Detalle de solicitud para back-office (camelCase)
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+      responses:
+        "200":
+          description: Detalle
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1AdminRequestDetail" }
+        "400": { description: INVALID_ID }
+        "403": { description: FORBIDDEN }
+        "404": { description: REQUEST_NOT_FOUND }
+
+  /ws/dispatch/request/{id}:
+    get:
+      operationId: v1DispatchWebSocket
+      tags: [ImplementedV1]
+      summary: WebSocket de estado del viaje (pasajero y conductor comparten sala)
+      description: |
+        `ws(s)://<host>/ws/dispatch/request/{id}?token=<JWT>`. Solo pasajero, conductor asignado,
+        conductor con oferta viva o roles ADMIN/SUPER_ADMIN/SUPPORT (si no, cierre con "forbidden").
+        Mensajes `V1WsMessage`: `{"type": T, "payload": {"request_id", "status", ...}}`
+
+        | type | status | payload adicional |
+        |------|--------|-------------------|
+        | DRIVER_FOUND | SEARCHING | offer_id, driver_id, pickup_eta_seconds |
+        | DRIVER_ACCEPTED | ASSIGNED | driver_id, offer_id, pickup_eta_seconds |
+        | DRIVER_ARRIVED | DRIVER_ARRIVED | driver_id, arrived_at, wait_seconds |
+        | ON_TRIP | ON_TRIP | driver_id, started_at |
+        | COMPLETED | COMPLETED | driver_id, final_fare (number), currency, distance_km, trip_duration_seconds, completed_at |
+        | CANCELLED | CANCELLED | reason, cancelled_by (CLIENT/DRIVER/SYSTEM), cancellation_fee (number), currency?, no_show?, driver_id? |
+        | DRIVER_CANCELLED | SEARCHING | driver_id, reason, cancelled_by=DRIVER, reassigning=true |
+        | DESTINATION_CHANGED | (actual) | new_dest_lat, new_dest_lng, new_dest_addr, new_dest_address, new_total, delta_fare |
+      parameters:
+        - $ref: "#/components/parameters/DispatchRequestId"
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "101":
+          description: Switching Protocols
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/V1WsMessage" }
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  parameters:
+    DispatchRequestId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID de la solicitud de viaje (UUID v4)"
+
+    DispatchOfferId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID de la oferta de viaje (UUID v4)"
+
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+      description: "Cursor opaco para paginación (obtenido de la respuesta anterior)"
+
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: "Cantidad de resultados por página (máx 100)"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    LocationPoint:
+      type: object
+      description: "Punto geográfico con coordenadas y dirección"
+      required: [latitude, longitude, address]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          description: "Latitud (WGS84)"
+          example: -0.1807
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          description: "Longitud (WGS84)"
+          example: -78.4678
+        address:
+          type: string
+          maxLength: 500
+          description: "Dirección legible"
+          example: "Av. Amazonas N36-152, Quito"
+
+    CreateDispatchRequestBody:
+      type: object
+      required: [origin, destination, category_id, fare_quote_id, payment_method_id, passenger_count]
+      properties:
+        origin:
+          $ref: "#/components/schemas/LocationPoint"
+        destination:
+          $ref: "#/components/schemas/LocationPoint"
+        category_id:
+          type: string
+          format: uuid
+          description: "Categoría de servicio (catalog-service)"
+        fare_quote_id:
+          type: string
+          format: uuid
+          description: "ID de la cotización previa (dispatch_quotes.id)"
+        payment_method_id:
+          type: string
+          format: uuid
+          description: "Método de pago seleccionado (user-service)"
+        passenger_count:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: "Cantidad de pasajeros (1-4)"
+          example: 2
+
+    CancelRequestBody:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: "Motivo de cancelación"
+          example: "Ya no necesito el viaje"
+
+    StartTripBody:
+      type: object
+      required: [otp_code]
+      properties:
+        otp_code:
+          type: string
+          pattern: '^\d{4}$'
+          description: "Código OTP de 4 dígitos proporcionado por el pasajero"
+          example: "4829"
+
+    RejectOfferBody:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 200
+          description: "Motivo de rechazo (opcional)"
+          example: "Destino muy lejos"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    CreateDispatchRequestResponse:
+      type: object
+      required: [request_id, status, estimated_pickup_minutes, fare_quote, created_at]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [SEARCHING]
+          description: "Estado inicial: SEARCHING"
+        estimated_pickup_minutes:
+          type: integer
+          description: "Tiempo estimado de recogida (minutos)"
+        fare_quote:
+          $ref: "#/components/schemas/FareQuoteSummary"
+        created_at:
+          type: string
+          format: date-time
+
+    FareQuoteSummary:
+      type: object
+      required: [total, currency]
+      properties:
+        total:
+          type: number
+          format: double
+          description: "Tarifa total cotizada"
+          example: 4.7500
+        currency:
+          type: string
+          maxLength: 3
+          description: "Moneda ISO 4217"
+          example: "USD"
+        surge_multiplier:
+          type: number
+          format: double
+          description: "Multiplicador de alta demanda aplicado"
+          example: 1.0000
+
+    DriverSummary:
+      type: object
+      description: "Resumen del conductor asignado"
+      properties:
+        id:
+          type: string
+          format: uuid
+        first_name:
+          type: string
+        last_name:
+          type: string
+        phone:
+          type: string
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+        vehicle:
+          $ref: "#/components/schemas/VehicleSummary"
+        rating:
+          type: number
+          format: double
+          description: "Rating promedio del conductor"
+          example: 4.85
+
+    VehicleSummary:
+      type: object
+      description: "Resumen del vehículo asignado"
+      properties:
+        plate:
+          type: string
+          example: "PBX-1234"
+        brand:
+          type: string
+          example: "Toyota"
+        model:
+          type: string
+          example: "Corolla"
+        color:
+          type: string
+          example: "Blanco"
+        year:
+          type: integer
+          example: 2022
+
+    DispatchRequest:
+      type: object
+      description: "Solicitud de viaje on-demand completa"
+      required: [id, quote_id, user_id, status, origin, destination, category_id, passenger_count, payment_method_id, fare_quote, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        quote_id:
+          type: string
+          format: uuid
+          description: "FK → dispatch_quotes.id"
+        user_id:
+          type: string
+          format: uuid
+          description: "user_id del cliente (auth-service)"
+        status:
+          type: string
+          enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+          description: "Estado actual de la solicitud"
+        origin:
+          $ref: "#/components/schemas/LocationPoint"
+        destination:
+          $ref: "#/components/schemas/LocationPoint"
+        category_id:
+          type: string
+          format: uuid
+          description: "Categoría de servicio"
+        passenger_count:
+          type: integer
+          minimum: 1
+          maximum: 4
+        payment_method_id:
+          type: string
+          format: uuid
+        fare_quote:
+          $ref: "#/components/schemas/FareQuoteSummary"
+        final_fare:
+          type: number
+          format: double
+          nullable: true
+          description: "Tarifa final cobrada (USD) — disponible al completar"
+        driver:
+          allOf:
+            - $ref: "#/components/schemas/DriverSummary"
+          nullable: true
+          description: "Conductor asignado (null si aún no hay asignación)"
+        eta_minutes:
+          type: integer
+          nullable: true
+          description: "Tiempo estimado de llegada del conductor (minutos)"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DispatchRequestListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/DispatchRequest"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página (null si no hay más)"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados disponibles"
+
+    DispatchRequestStatusResponse:
+      type: object
+      required: [request_id, status]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+        cancelled_at:
+          type: string
+          format: date-time
+          description: "Timestamp de cancelación (solo si status=CANCELLED)"
+        arrived_at:
+          type: string
+          format: date-time
+          description: "Timestamp de llegada del conductor (solo si status=DRIVER_ARRIVED)"
+        started_at:
+          type: string
+          format: date-time
+          description: "Timestamp de inicio del viaje (solo si status=IN_PROGRESS)"
+
+    CompleteTripResponse:
+      type: object
+      required: [request_id, status, final_fare, currency, completed_at]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [COMPLETED]
+        final_fare:
+          type: number
+          format: double
+          description: "Tarifa final cobrada (USD)"
+          example: 4.7500
+        currency:
+          type: string
+          maxLength: 3
+          example: "USD"
+        completed_at:
+          type: string
+          format: date-time
+
+    DispatchOffer:
+      type: object
+      description: "Oferta de viaje enviada a un conductor candidato"
+      required: [id, request_id, status, pickup, destination, passenger_count, fare_total, currency, offered_at, expires_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        request_id:
+          type: string
+          format: uuid
+          description: "FK → dispatch_requests.id"
+        driver_id:
+          type: string
+          format: uuid
+          description: "user_id del conductor candidato"
+        status:
+          type: string
+          enum: [PENDING, ACCEPTED, REJECTED, EXPIRED]
+          description: "Estado de la oferta"
+        score:
+          type: number
+          format: double
+          nullable: true
+          description: "Score multifactor (cercanía+rating+rechazos+dirección)"
+        pickup:
+          $ref: "#/components/schemas/LocationPoint"
+        destination:
+          $ref: "#/components/schemas/LocationPoint"
+        passenger_count:
+          type: integer
+          minimum: 1
+          maximum: 4
+        fare_total:
+          type: number
+          format: double
+          description: "Tarifa total del viaje"
+          example: 4.7500
+        currency:
+          type: string
+          maxLength: 3
+          example: "USD"
+        category_name:
+          type: string
+          description: "Nombre de la categoría de servicio"
+          example: "Estándar"
+        estimated_pickup_minutes:
+          type: integer
+          description: "Tiempo estimado de llegada al punto de recogida"
+        offered_at:
+          type: string
+          format: date-time
+          description: "Timestamp de envío de la oferta"
+        responded_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp de respuesta del conductor"
+        rejection_reason:
+          type: string
+          nullable: true
+          maxLength: 200
+          description: "Motivo de rechazo (si aplica)"
+        expires_at:
+          type: string
+          format: date-time
+          description: "Expiración de la oferta (15s después de offered_at)"
+
+    DispatchOfferListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/DispatchOffer"
+
+    AcceptOfferResponse:
+      type: object
+      required: [request_id, pickup, destination, passenger_count, fare_total, navigation_url]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        pickup:
+          $ref: "#/components/schemas/LocationPoint"
+        destination:
+          $ref: "#/components/schemas/LocationPoint"
+        passenger_count:
+          type: integer
+          minimum: 1
+          maximum: 4
+        fare_total:
+          type: number
+          format: double
+          example: 4.7500
+        navigation_url:
+          type: string
+          format: uri
+          description: "URL de navegación hacia el punto de recogida"
+          example: "https://maps.google.com/?daddr=-0.1807,-78.4678"
+
+    DispatchStateLog:
+      type: object
+      description: "Registro de auditoría de transición de estado del dispatch request"
+      required: [id, request_id, to_status, triggered_by, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        request_id:
+          type: string
+          format: uuid
+          description: "FK → dispatch_requests.id"
+        from_status:
+          type: string
+          nullable: true
+          enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+          description: "Estado anterior (null para creación)"
+        to_status:
+          type: string
+          enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+          description: "Estado nuevo"
+        triggered_by:
+          type: string
+          enum: [CLIENT, DRIVER, SYSTEM, ADMIN]
+          description: "Origen de la transición"
+        actor_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "user_id del actor que disparó la transición"
+        metadata:
+          type: object
+          nullable: true
+          description: "Datos adicionales de la transición (JSONB)"
+        created_at:
+          type: string
+          format: date-time
+          description: "Timestamp de la transición"
+
+    # ─── WebSocket Schemas ────────────────────────────────────────
+    WsMessage:
+      type: object
+      description: "Formato de mensaje WebSocket enviado por el servidor"
+      required: [event, data, timestamp]
+      properties:
+        event:
+          type: string
+          enum: [STATUS_CHANGE, DRIVER_ASSIGNED, DRIVER_LOCATION, ETA_UPDATE]
+          description: "Tipo de evento"
+        data:
+          oneOf:
+            - $ref: "#/components/schemas/WsStatusChangeData"
+            - $ref: "#/components/schemas/WsDriverAssignedData"
+            - $ref: "#/components/schemas/WsDriverLocationData"
+            - $ref: "#/components/schemas/WsEtaUpdateData"
+          description: "Payload del evento"
+        timestamp:
+          type: string
+          format: date-time
+          description: "Timestamp del evento (ISO 8601)"
+
+    WsStatusChangeData:
+      type: object
+      description: "Datos del evento STATUS_CHANGE"
+      required: [request_id, status]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [SEARCHING, DRIVER_ASSIGNED, DRIVER_EN_ROUTE, DRIVER_ARRIVED, IN_PROGRESS, COMPLETED, CANCELLED, NO_DRIVER_FOUND, DRIVER_CANCELLED]
+
+    WsDriverAssignedData:
+      type: object
+      description: "Datos del evento DRIVER_ASSIGNED"
+      required: [request_id, driver, eta_minutes]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        driver:
+          $ref: "#/components/schemas/DriverSummary"
+        eta_minutes:
+          type: integer
+          description: "Tiempo estimado de llegada del conductor (minutos)"
+
+    WsDriverLocationData:
+      type: object
+      description: "Datos del evento DRIVER_LOCATION (durante approach)"
+      required: [request_id, location]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        location:
+          type: object
+          required: [latitude, longitude]
+          properties:
+            latitude:
+              type: number
+              format: double
+            longitude:
+              type: number
+              format: double
+        heading:
+          type: number
+          format: double
+          nullable: true
+          description: "Dirección del conductor en grados (0-360)"
+
+    WsEtaUpdateData:
+      type: object
+      description: "Datos del evento ETA_UPDATE"
+      required: [request_id, eta_minutes]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        eta_minutes:
+          type: integer
+          description: "Tiempo estimado de llegada actualizado (minutos)"
+
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: OFFER_EXPIRED, REQUEST_NOT_FOUND)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+    # ─── Implemented v1 contract ─────────────────────────────────
+    V1CancelBody:
+      type: object
+      description: "Cuerpo opcional; sin reason se usa 'user_requested' (pasajero) o 'DRIVER_CANCELLED' (conductor)"
+      properties:
+        reason: { type: string, maxLength: 500, example: PASSENGER_NO_SHOW }
+
+    V1RequestDetail:
+      type: object
+      description: "Solicitud/viaje privado. Montos como number (redondeados a centavos); fechas RFC3339 UTC; campos nulos presentes como null."
+      properties:
+        id: { type: string, format: uuid }
+        request_id: { type: string, format: uuid }
+        quote_id: { type: string, format: uuid }
+        passenger_id: { type: string, format: uuid }
+        driver_id: { type: [string, "null"], format: uuid }
+        vehicle_id: { type: [string, "null"], format: uuid }
+        status:
+          type: string
+          enum: [SEARCHING, ASSIGNED, DRIVER_ARRIVED, ON_TRIP, COMPLETED, CANCELLED]
+        origin_lat: { type: number }
+        origin_lng: { type: number }
+        origin_address: { type: string }
+        dest_lat: { type: number, description: "Destino vigente (incluye cambio de destino confirmado)" }
+        dest_lng: { type: number }
+        dest_address: { type: string }
+        fare: { type: number, description: "Tarifa cotizada (upfront)", example: 7.4 }
+        final_fare: { type: [number, "null"], description: "Tarifa a pagar: tras cambio de destino o al completar" }
+        currency: { type: string, example: USD }
+        distance_km: { type: number }
+        trip_duration_seconds: { type: integer }
+        pickup_eta_seconds: { type: integer }
+        payment_method_id: { type: [string, "null"] }
+        cancel_reason: { type: [string, "null"] }
+        cancelled_by: { type: [string, "null"], enum: [CLIENT, DRIVER, SYSTEM, null] }
+        cancellation_fee: { type: [number, "null"] }
+        assigned_at: { type: [string, "null"], format: date-time }
+        arrived_at: { type: [string, "null"], format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+        cancelled_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    V1WsMessage:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [DRIVER_FOUND, DRIVER_ACCEPTED, DRIVER_ARRIVED, ON_TRIP, COMPLETED, CANCELLED, DRIVER_CANCELLED, DESTINATION_CHANGED]
+        payload:
+          type: object
+          required: [request_id, status]
+          additionalProperties: true
+          properties:
+            request_id: { type: string, format: uuid }
+            status: { type: string }
+
+    V1AdminMetrics:
+      type: object
+      properties:
+        activeTrips: { type: integer }
+        avgPickupEtaSeconds: { type: number }
+        acceptanceRate: { type: number, minimum: 0, maximum: 1 }
+        cancellationRate: { type: number, minimum: 0, maximum: 1 }
+
+    V1AdminRequestItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        passengerId: { type: string, format: uuid }
+        driverId: { type: string, format: uuid, description: "Omitido si no hay conductor asignado" }
+        status: { type: string }
+        originAddress: { type: string }
+        destAddress: { type: string }
+        fare: { type: string, example: "7.40", description: "Monto a pagar (final_fare si existe, si no la cotizada), 2 decimales" }
+        createdAt: { type: string, format: date-time }
+
+    V1AdminRequestDetail:
+      allOf:
+        - $ref: "#/components/schemas/V1AdminRequestItem"
+        - type: object
+          properties:
+            quoteId: { type: string, format: uuid }
+            vehicleId: { type: string, format: uuid }
+            quotedFare: { type: string, example: "7.40" }
+            finalFare: { type: [string, "null"] }
+            currency: { type: string }
+            originLat: { type: number }
+            originLng: { type: number }
+            destLat: { type: number }
+            destLng: { type: number }
+            distanceKm: { type: number }
+            tripDurationSeconds: { type: integer }
+            pickupEtaSeconds: { type: integer }
+            paymentMethodId: { type: [string, "null"] }
+            cancelReason: { type: [string, "null"] }
+            cancelledBy: { type: [string, "null"] }
+            cancellationFee: { type: [string, "null"], example: "2.22" }
+            assignedAt: { type: [string, "null"], format: date-time }
+            arrivedAt: { type: [string, "null"], format: date-time }
+            startedAt: { type: [string, "null"], format: date-time }
+            completedAt: { type: [string, "null"], format: date-time }
+            cancelledAt: { type: [string, "null"], format: date-time }
+            updatedAt: { type: string, format: date-time }
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/dispatch/..."
+            errors:
+              - field: passenger_count
+                message: "Debe ser un número entre 1 y 4"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/dispatch/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/dispatch/admin/requests"
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/dispatch/..."

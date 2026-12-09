@@ -1,0 +1,184 @@
+# Prometheus alert rules for Ruky ride-sharing platform
+
+groups:
+  # ===========================================================================
+  # Service Health
+  # ===========================================================================
+  - name: service_health
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "The service {{ $labels.job }} (instance {{ $labels.instance }}) has been unreachable for more than 1 minute."
+
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum by (service) (rate(http_requests_total[5m]))
+          ) > 0.05
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High 5xx error rate on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} has a 5xx error rate above 5% over the last 5 minutes. Current value: {{ $value | humanizePercentage }}."
+
+      - alert: HighLatencyP99
+        expr: |
+          histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 latency on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} p99 latency is above 2 seconds for the last 5 minutes. Current value: {{ $value | humanizeDuration }}."
+
+  # ===========================================================================
+  # Booking Alerts
+  # ===========================================================================
+  - name: booking_alerts
+    rules:
+      - alert: BookingDropRate
+        expr: |
+          (
+            sum(rate(bookings_cancelled_total[10m]))
+            /
+            sum(rate(bookings_created_total[10m]))
+          ) > 0.20
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High booking cancellation rate"
+          description: "More than 20% of bookings have been cancelled in the last 10 minutes. Current rate: {{ $value | humanizePercentage }}."
+
+      - alert: NoBookingsCreated
+        expr: |
+          sum(increase(bookings_created_total[15m])) == 0
+          and ON() (hour() >= 7 and hour() <= 23)
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No bookings created during business hours"
+          description: "Zero bookings have been created in the last 15 minutes during business hours (07:00-23:00). This may indicate a critical service failure."
+
+      - alert: PaymentFailureRate
+        expr: |
+          (
+            sum(rate(payment_failures_total[5m]))
+            /
+            sum(rate(payment_attempts_total[5m]))
+          ) > 0.10
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High payment failure rate"
+          description: "Payment failure rate exceeds 10% over the last 5 minutes. Current rate: {{ $value | humanizePercentage }}."
+
+  # ===========================================================================
+  # Driver Alerts
+  # ===========================================================================
+  - name: driver_alerts
+    rules:
+      - alert: LowDriverAvailability
+        expr: drivers_online_total < 3
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Low driver availability"
+          description: "There are fewer than 3 online drivers for the last 5 minutes. Current count: {{ $value }}."
+
+      - alert: DriverWentOffline
+        expr: |
+          sum(increase(driver_went_offline_total[2m])) > 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Multiple drivers went offline simultaneously"
+          description: "More than 5 drivers went offline within a 2-minute window. Current count: {{ $value }}. This may indicate a system issue."
+
+      - alert: GPSPingDropRate
+        expr: |
+          (
+            sum(rate(ping_dropped_total[5m]))
+            /
+            sum(rate(ping_received_total[5m]))
+          ) > 0.05
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High GPS ping drop rate"
+          description: "GPS ping drop rate exceeds 5% over the last 5 minutes. Current rate: {{ $value | humanizePercentage }}."
+
+  # ===========================================================================
+  # Infrastructure
+  # ===========================================================================
+  - name: infrastructure
+    rules:
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is down"
+          description: "PostgreSQL instance has been unreachable for more than 1 minute."
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is down"
+          description: "Redis instance has been unreachable for more than 1 minute."
+
+      - alert: RabbitMQDown
+        expr: rabbitmq_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RabbitMQ is down"
+          description: "RabbitMQ instance has been unreachable for more than 1 minute."
+
+      - alert: HighMemoryUsage
+        expr: |
+          (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+          description: "Memory usage on {{ $labels.instance }} is above 85% for the last 5 minutes. Current usage: {{ $value | humanizePercentage }}."
+
+      - alert: HighCPUUsage
+        expr: |
+          (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU usage on {{ $labels.instance }} is above 80% for the last 5 minutes. Current usage: {{ $value | humanizePercentage }}."
+
+      - alert: DiskSpaceRunningOut
+        expr: |
+          (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) < 0.10
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk space running out on {{ $labels.instance }}"
+          description: "Less than 10% disk space remaining on {{ $labels.instance }} (mount: {{ $labels.mountpoint }}). Current free: {{ $value | humanizePercentage }}."

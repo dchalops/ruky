@@ -1,0 +1,276 @@
+// ============================================================
+// RUKY — user-service — Prisma schema (database: user_db)
+//
+// Source of truth for the DB is prisma/migrations/*. The geometry columns
+// (`geo`, `last_location`) are STORED generated columns computed by PostGIS
+// from the numeric lat/lng columns; Prisma never writes them, they exist only
+// for spatial indexes / queries. NOTE: `prisma migrate dev` cannot model the
+// GIST indexes / generated expressions and will propose dropping them: always
+// hand-edit generated migrations to keep them.
+// ============================================================
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DriverDocType {
+  LICENSE
+  ID_CARD
+  VEHICLE_REGISTRATION
+  INSURANCE
+  CRIMINAL_RECORD
+  PHOTO
+  SOAT
+  TECHNICAL_INSPECTION
+  ID_FRONT
+  ID_BACK
+  SELFIE_KYC
+
+  @@map("driver_doc_type")
+}
+
+enum DocReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("doc_review_status")
+}
+
+enum DriverOnlineStatus {
+  OFFLINE
+  ONLINE
+  ON_TRIP
+  ON_BREAK
+
+  @@map("driver_online_status")
+}
+
+enum PaymentGateway {
+  STRIPE
+  MERCADOPAGO
+  CULQI
+  NIUBIZ
+
+  @@map("payment_gateway")
+}
+
+enum KycStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("kyc_status")
+}
+
+/// Extended client profile. PK = users.id from auth-service.
+/// first_name/last_name/phone/email are a local copy of auth-service identity.
+model ClientProfile {
+  id                    String    @id @db.Uuid
+  firstName             String    @default("") @map("first_name") @db.VarChar(100)
+  lastName              String    @default("") @map("last_name") @db.VarChar(100)
+  phone                 String    @default("") @db.VarChar(20)
+  email                 String?   @db.VarChar(255)
+  avatarUrl             String?   @map("avatar_url") @db.VarChar(500)
+  bio                   String?   @db.VarChar(500)
+  /// O+ O- A+ A- B+ B- AB+ AB- (null = not given)
+  bloodType             String?   @map("blood_type") @db.VarChar(3)
+  /// Birthday without the year: "MM-DD" (null = not given)
+  birthday              String?   @db.VarChar(5)
+  notificationPushToken String?   @map("notification_push_token") @db.VarChar(300)
+  pushPlatform          String?   @map("push_platform") @db.VarChar(10)
+  ratingAsClient        Decimal   @default(5.00) @map("rating_as_client") @db.Decimal(3, 2)
+  ratingCount           Int       @default(0) @map("rating_count")
+  totalTrips            Int       @default(0) @map("total_trips")
+  accountStatus         String    @default("ACTIVE") @map("account_status") @db.VarChar(30)
+  identitySyncedAt      DateTime? @map("identity_synced_at") @db.Timestamptz()
+  deletionRequestedAt   DateTime? @map("deletion_requested_at") @db.Timestamptz()
+  anonymizedAt          DateTime? @map("anonymized_at") @db.Timestamptz()
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  @@index([deletionRequestedAt])
+  @@map("client_profiles")
+}
+
+/// Extended driver profile. PK = users.id from auth-service.
+model DriverProfile {
+  id                      String                                @id @db.Uuid
+  firstName               String                                @default("") @map("first_name") @db.VarChar(100)
+  lastName                String                                @default("") @map("last_name") @db.VarChar(100)
+  phone                   String                                @default("") @db.VarChar(20)
+  email                   String?                               @db.VarChar(255)
+  avatarUrl               String?                               @map("avatar_url") @db.VarChar(500)
+  bio                     String?                               @db.VarChar(500)
+  /// O+ O- A+ A- B+ B- AB+ AB- (null = not given)
+  bloodType               String?                               @map("blood_type") @db.VarChar(3)
+  /// Birthday without the year: "MM-DD" (null = not given)
+  birthday                String?                               @db.VarChar(5)
+  licenseNumber           String?                               @map("license_number") @db.VarChar(30)
+  licenseExpiry           DateTime?                             @map("license_expiry") @db.Date
+  vehicleId               String?                               @map("vehicle_id") @db.Uuid
+  rating                  Decimal                               @default(5.00) @db.Decimal(3, 2)
+  ratingCount             Int                                   @default(0) @map("rating_count")
+  totalTrips              Int                                   @default(0) @map("total_trips")
+  balance                 Decimal                               @default(0) @db.Decimal(14, 4)
+  status                  DriverOnlineStatus                    @default(OFFLINE)
+  onlineSince             DateTime?                             @map("online_since") @db.Timestamptz()
+  lastLatitude            Decimal?                              @map("last_latitude") @db.Decimal(9, 6)
+  lastLongitude           Decimal?                              @map("last_longitude") @db.Decimal(9, 6)
+  lastLocation            Unsupported("geometry(Point, 4326)")? @map("last_location")
+  lastSeenAt              DateTime?                             @map("last_seen_at") @db.Timestamptz()
+  notificationPushToken   String?                               @map("notification_push_token") @db.VarChar(300)
+  pushPlatform            String?                               @map("push_platform") @db.VarChar(10)
+  accountStatus           String                                @default("ACTIVE") @map("account_status") @db.VarChar(30)
+  identitySyncedAt        DateTime?                             @map("identity_synced_at") @db.Timestamptz()
+  deletionRequestedAt     DateTime?                             @map("deletion_requested_at") @db.Timestamptz()
+  anonymizedAt            DateTime?                             @map("anonymized_at") @db.Timestamptz()
+  // Monthly subscription: last paid month "YYYY-MM" (app enabled while >= current month)
+  subscriptionPaidThrough String?                               @map("subscription_paid_through") @db.VarChar(7)
+  /// Free days granted by a promotion: the app stays enabled until then even
+  /// if the current month is unpaid.
+  subscriptionBonusUntil  DateTime?                             @map("subscription_bonus_until")
+  /// SUBSCRIPTION (monthly fee, no commission) | COMMISSION (per trip, no monthly fee); null = global default
+  billingMode             String?                               @map("billing_mode") @db.VarChar(20)
+  // Administrative block shown to the driver: PAYMENT_PENDING | ADMINISTRATIVE | OTHER
+  blockReason             String?                               @map("block_reason") @db.VarChar(30)
+  blockMessage            String?                               @map("block_message") @db.VarChar(500)
+  blockedAt               DateTime?                             @map("blocked_at") @db.Timestamptz()
+  blockedBy               String?                               @map("blocked_by") @db.Uuid
+  createdAt               DateTime                              @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt               DateTime                              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  documents            DriverDocument[]
+  kyc                  KycRecord?
+  subscriptionPayments DriverSubscriptionPayment[]
+
+  @@index([status])
+  @@index([deletionRequestedAt])
+  @@map("driver_profiles")
+}
+
+model DriverDocument {
+  id         String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  driverId   String          @map("driver_id") @db.Uuid
+  type       DriverDocType
+  fileUrl    String          @map("file_url") @db.VarChar(500)
+  storageKey String          @map("storage_key") @db.VarChar(300)
+  mimeType   String          @map("mime_type") @db.VarChar(100)
+  sizeBytes  Int             @map("size_bytes")
+  expiryDate DateTime?       @map("expiry_date") @db.Date
+  status     DocReviewStatus @default(PENDING)
+  reviewedBy String?         @map("reviewed_by") @db.Uuid
+  reviewNote String?         @map("review_note") @db.VarChar(500)
+  uploadedAt DateTime        @default(now()) @map("uploaded_at") @db.Timestamptz()
+  reviewedAt DateTime?       @map("reviewed_at") @db.Timestamptz()
+
+  driver DriverProfile @relation(fields: [driverId], references: [id], onDelete: Cascade)
+
+  @@index([driverId, type, uploadedAt])
+  @@map("driver_documents")
+}
+
+model EmergencyContact {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  name         String   @db.VarChar(150)
+  phone        String   @db.VarChar(20)
+  relationship String?  @db.VarChar(50)
+  isPrimary    Boolean  @default(false) @map("is_primary")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  @@index([userId])
+  @@map("emergency_contacts")
+}
+
+model FavoriteLocation {
+  id        String                                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String                                @map("user_id") @db.Uuid
+  label     String                                @db.VarChar(50)
+  address   String
+  latitude  Decimal                               @db.Decimal(9, 6)
+  longitude Decimal                               @db.Decimal(9, 6)
+  geo       Unsupported("geometry(Point, 4326)")?
+  createdAt DateTime                              @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([userId])
+  @@map("favorite_locations")
+}
+
+model PaymentMethodToken {
+  id        String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  gateway   PaymentGateway
+  token     String
+  last4     String?        @db.VarChar(4)
+  brand     String?        @db.VarChar(20)
+  expMonth  Int?           @map("exp_month") @db.SmallInt
+  expYear   Int?           @map("exp_year") @db.SmallInt
+  isDefault Boolean        @default(false) @map("is_default")
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+  deletedAt DateTime?      @map("deleted_at") @db.Timestamptz()
+
+  @@index([userId])
+  @@map("payment_method_tokens")
+}
+
+/// One KYC record per driver (current state); history lives in driver_documents.
+model KycRecord {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @unique @map("user_id") @db.Uuid
+  status     KycStatus @default(PENDING)
+  reviewedBy String?   @map("reviewed_by") @db.Uuid
+  note       String?
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  driver DriverProfile @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("kyc_records")
+}
+
+/// Audit trail of PII access by ADMIN / SUPER_ADMIN / SUPPORT (docs/05-seguridad).
+model PiiAccessLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  accessedBy String   @map("accessed_by") @db.Uuid
+  resource   String   @db.VarChar(100)
+  action     String   @db.VarChar(20)
+  ipAddress  String?  @map("ip_address") @db.VarChar(45)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([userId, createdAt])
+  @@map("pii_access_log")
+}
+
+/// Idempotency ledger for consumed RabbitMQ events.
+model ProcessedEvent {
+  eventKey    String   @id @map("event_key") @db.VarChar(200)
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz()
+
+  @@map("processed_events")
+}
+
+/// Monthly subscription payments recorded by staff (one per driver and month).
+model DriverSubscriptionPayment {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  driverId   String   @map("driver_id") @db.Uuid
+  period     String   @db.VarChar(7) // "YYYY-MM"
+  amount     Decimal  @db.Decimal(10, 2)
+  method     String   @db.VarChar(20) // CASH | TRANSFER | CARD | OTHER
+  note       String?  @db.VarChar(300)
+  recordedBy String?  @map("recorded_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  driver DriverProfile @relation(fields: [driverId], references: [id], onDelete: Cascade)
+
+  @@unique([driverId, period])
+  @@map("driver_subscription_payments")
+}

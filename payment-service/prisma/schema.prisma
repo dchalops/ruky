@@ -1,0 +1,395 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Transaction {
+  id             String    @id @default(uuid()) @db.Uuid
+  bookingId      String?   @map("booking_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  driverId       String?   @map("driver_id") @db.Uuid
+  type           String    @db.VarChar(20)
+  amount         Decimal   @db.Decimal(14, 4)
+  currency       String    @default("USD") @db.VarChar(3)
+  gateway        String    @db.VarChar(20)
+  gatewayRef     String?   @unique @map("gateway_ref") @db.VarChar(200)
+  status         String    @default("PENDING") @db.VarChar(20)
+  metadata       Json?
+  idempotencyKey String?   @unique @map("idempotency_key") @db.VarChar(100)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at")
+
+  refunds  Refund[]
+  invoices Invoice[]
+
+  @@index([bookingId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([driverId])
+  @@index([status])
+  @@map("transactions")
+}
+
+model Refund {
+  id               String    @id @default(uuid()) @db.Uuid
+  transactionId    String    @map("transaction_id") @db.Uuid
+  amount           Decimal   @db.Decimal(14, 4)
+  reason           String?
+  gatewayRefundRef String?   @map("gateway_refund_ref") @db.VarChar(200)
+  status           String    @default("PENDING") @db.VarChar(20)
+  idempotencyKey   String?   @unique @map("idempotency_key") @db.VarChar(100)
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  transaction Transaction @relation(fields: [transactionId], references: [id])
+
+  @@index([transactionId])
+  @@index([status])
+  @@map("refunds")
+}
+
+model DriverBalance {
+  driverId    String   @id @map("driver_id") @db.Uuid
+  available   Decimal  @default(0) @db.Decimal(14, 4)
+  pending     Decimal  @default(0) @db.Decimal(14, 4)
+  totalEarned Decimal  @default(0) @map("total_earned") @db.Decimal(14, 4)
+  currency    String   @default("USD") @db.VarChar(3)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("driver_balances")
+}
+
+model PayoutBatch {
+  id           String    @id @default(uuid()) @db.Uuid
+  status       String    @default("PENDING") @db.VarChar(20)
+  totalAmount  Decimal   @default(0) @map("total_amount") @db.Decimal(14, 4)
+  totalDrivers Int       @default(0) @map("total_drivers")
+  processedAt  DateTime? @map("processed_at")
+  createdBy    String?   @map("created_by") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  payouts Payout[]
+
+  @@index([status])
+  @@map("payout_batches")
+}
+
+model Payout {
+  id          String    @id @default(uuid()) @db.Uuid
+  /// Null while a driver-requested payout waits to be included in a batch.
+  batchId     String?   @map("batch_id") @db.Uuid
+  driverId    String    @map("driver_id") @db.Uuid
+  amount      Decimal   @db.Decimal(14, 4)
+  currency    String    @default("USD") @db.VarChar(3)
+  gateway     String    @db.VarChar(20)
+  gatewayRef  String?   @map("gateway_ref") @db.VarChar(200)
+  /// REQUESTED (driver request, amount held) | PENDING | SUCCEEDED | FAILED
+  status      String    @default("PENDING") @db.VarChar(20)
+  /// BATCH (admin batch from available balance) | DRIVER_REQUEST
+  source      String    @default("BATCH") @db.VarChar(20)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  processedAt DateTime? @map("processed_at")
+
+  batch PayoutBatch? @relation(fields: [batchId], references: [id])
+
+  @@index([batchId])
+  @@index([driverId, createdAt(sort: Desc)])
+  @@index([status])
+  @@map("payouts")
+}
+
+model Invoice {
+  id            String   @id @default(uuid()) @db.Uuid
+  transactionId String   @map("transaction_id") @db.Uuid
+  userId        String   @map("user_id") @db.Uuid
+  invoiceNumber String   @unique @map("invoice_number") @db.VarChar(50)
+  subtotal      Decimal  @db.Decimal(14, 4)
+  tax           Decimal  @default(0) @db.Decimal(14, 4)
+  total         Decimal  @db.Decimal(14, 4)
+  currency      String   @default("USD") @db.VarChar(3)
+  pdfUrl        String?  @map("pdf_url") @db.VarChar(500)
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  transaction Transaction @relation(fields: [transactionId], references: [id])
+
+  @@index([transactionId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("invoices")
+}
+
+model FeeConfig {
+  id          String    @id @default(uuid()) @db.Uuid
+  categoryId  String?   @map("category_id") @db.Uuid
+  routeId     String?   @map("route_id") @db.Uuid
+  platformPct Decimal   @default(0.2000) @map("platform_pct") @db.Decimal(5, 4)
+  driverPct   Decimal   @default(0.8000) @map("driver_pct") @db.Decimal(5, 4)
+  validFrom   DateTime  @map("valid_from")
+  validTo     DateTime? @map("valid_to")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([categoryId, routeId])
+  @@map("fee_configs")
+}
+
+model WebhookLog {
+  id          String    @id @default(uuid()) @db.Uuid
+  gateway     String    @db.VarChar(20)
+  eventType   String    @map("event_type") @db.VarChar(100)
+  payload     Json
+  signature   String?   @db.VarChar(500)
+  processed   Boolean   @default(false)
+  error       String?
+  receivedAt  DateTime  @default(now()) @map("received_at")
+  processedAt DateTime? @map("processed_at")
+
+  @@index([gateway, receivedAt(sort: Desc)])
+  @@index([processed, receivedAt])
+  @@map("webhooks_log")
+}
+
+model OutboxEvent {
+  id            Int       @id @default(autoincrement())
+  aggregateType String    @map("aggregate_type") @db.VarChar(50)
+  aggregateId   String    @map("aggregate_id") @db.Uuid
+  eventType     String    @map("event_type") @db.VarChar(100)
+  payload       Json
+  status        String    @default("PENDING") @db.VarChar(20)
+  attempts      Int       @default(0) @db.SmallInt
+  lastError     String?   @map("last_error")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  processedAt   DateTime? @map("processed_at")
+
+  @@index([status, createdAt])
+  @@map("outbox_events")
+}
+
+/// Stripe customer per passenger (cards are saved via Checkout in setup mode).
+model PaymentCustomer {
+  userId                 String   @id @map("user_id") @db.Uuid
+  gateway                String   @default("STRIPE") @db.VarChar(20)
+  gatewayCustomerId      String   @unique @map("gateway_customer_id") @db.VarChar(100)
+  defaultPaymentMethodId String?  @map("default_payment_method_id") @db.VarChar(100)
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@map("payment_customers")
+}
+
+/// Driver earnings ledger (one row per charge/capture/no-show fee/refund reversal).
+/// Feeds GET /drivers/me/earnings; settled rows have moved pending → available.
+model DriverEarning {
+  id             String    @id @default(uuid()) @db.Uuid
+  driverId       String    @map("driver_id") @db.Uuid
+  /// transaction id (TRIP / PRIVATE_RIDE / NO_SHOW) or refund id (REFUND_REVERSAL)
+  sourceId       String    @unique @map("source_id") @db.Uuid
+  transactionId  String?   @map("transaction_id") @db.Uuid
+  bookingId      String?   @map("booking_id") @db.Uuid
+  type           String    @db.VarChar(20)
+  grossAmount    Decimal   @map("gross_amount") @db.Decimal(14, 4)
+  driverAmount   Decimal   @map("driver_amount") @db.Decimal(14, 4)
+  platformAmount Decimal   @map("platform_amount") @db.Decimal(14, 4)
+  tipAmount      Decimal   @default(0) @map("tip_amount") @db.Decimal(14, 4)
+  currency       String    @default("USD") @db.VarChar(3)
+  earnedAt       DateTime  @default(now()) @map("earned_at")
+  settledAt      DateTime? @map("settled_at")
+
+  @@index([driverId, earnedAt])
+  @@index([driverId, settledAt])
+  @@map("driver_earnings")
+}
+
+/// Passenger cards with stable internal ids: booking-service and
+/// dispatch-service only accept UUID payment-method ids, while the gateway
+/// uses its own ids (Stripe pm_...). Rows are synced from the gateway on
+/// GET /payments/methods and keep brand/last4 so the list still renders when
+/// the gateway is unavailable. CASH is not stored: it is the well-known id
+/// CASH_PAYMENT_METHOD_ID, available to every passenger.
+model PaymentMethod {
+  id                     String    @id @default(uuid()) @db.Uuid
+  userId                 String    @map("user_id") @db.Uuid
+  /// CARD (only gateway-backed methods are stored)
+  type                   String    @default("CARD") @db.VarChar(10)
+  gateway                String    @db.VarChar(20)
+  gatewayPaymentMethodId String    @unique @map("gateway_payment_method_id") @db.VarChar(100)
+  gatewayCustomerId      String    @map("gateway_customer_id") @db.VarChar(100)
+  brand                  String?   @db.VarChar(30)
+  last4                  String?   @db.VarChar(4)
+  expMonth               Int?      @map("exp_month") @db.SmallInt
+  expYear                Int?      @map("exp_year") @db.SmallInt
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
+  /// Set when the card is removed (or no longer attached in the gateway).
+  detachedAt             DateTime? @map("detached_at")
+
+  @@index([userId])
+  @@map("payment_methods")
+}
+
+/// Passenger wallet ("saldo a favor") as a ledger. Credits (amount > 0) carry
+/// `remaining` (spent FIFO by expiry) and `expiresAt`; debits (amount < 0)
+/// record what consumed balance (BOOKING_PAYMENT, EXPIRED). Balance = sum of
+/// `remaining` of unexpired credits. `idempotencyKey` makes every movement
+/// exactly-once (event redeliveries, double clicks).
+model WalletEntry {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  /// CANCELLATION_CREDIT | SYSTEM_CANCELLATION_CREDIT | PROMO_CREDIT | ADJUSTMENT | BOOKING_PAYMENT | EXPIRED
+  type           String    @db.VarChar(40)
+  amount         Decimal   @db.Decimal(10, 2)
+  remaining      Decimal   @default(0) @db.Decimal(10, 2)
+  currency       String    @default("USD") @db.VarChar(3)
+  expiresAt      DateTime? @map("expires_at")
+  bookingId      String?   @map("booking_id") @db.Uuid
+  transactionId  String?   @map("transaction_id") @db.Uuid
+  description    String    @db.VarChar(300)
+  idempotencyKey String    @unique @map("idempotency_key") @db.VarChar(150)
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+  @@map("wallet_entries")
+}
+
+/// Loyalty promotions configured in the panel (Promociones).
+/// PASSENGER_FREE_ROUTE: every `threshold` completed route bookings → wallet
+///   credit (the fare of the last one, or `rewardAmount`), valid `rewardDays`.
+/// PASSENGER_PRIVATE_RIDE_CREDIT: after `threshold` completed route bookings →
+///   private-ride voucher up to `rewardAmount`, valid `rewardDays`.
+/// DRIVER_SUBSCRIPTION_DAYS: `threshold` completed route trips in the period →
+///   `rewardDays` free subscription days (user-service bonus).
+/// DRIVER_COMMISSION_DISCOUNT: `threshold` completed route trips in the
+///   period → platform commission `rewardAmount` (0..1) for `rewardDays`.
+model Promotion {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String    @db.VarChar(120)
+  description  String?   @db.VarChar(500)
+  audience     String    @db.VarChar(20)
+  type         String    @db.VarChar(40)
+  threshold    Int
+  /// ALL_TIME | MONTH (calendar month, America/Guayaquil)
+  period       String    @default("ALL_TIME") @db.VarChar(20)
+  repeatable   Boolean   @default(true)
+  rewardAmount Decimal?  @map("reward_amount") @db.Decimal(10, 4)
+  rewardDays   Int?      @map("reward_days")
+  active       Boolean   @default(true)
+  startsAt     DateTime? @map("starts_at")
+  endsAt       DateTime? @map("ends_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@index([audience, active])
+  @@map("promotions")
+}
+
+/// One counted activity per promotion and subject (booking or trip id).
+model PromotionProgress {
+  id          String   @id @default(uuid()) @db.Uuid
+  promotionId String   @map("promotion_id") @db.Uuid
+  subjectId   String   @map("subject_id") @db.Uuid
+  periodKey   String   @map("period_key") @db.VarChar(10)
+  refId       String   @map("ref_id") @db.VarChar(100)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([promotionId, subjectId, refId])
+  @@index([promotionId, subjectId, periodKey])
+  @@map("promotion_progress")
+}
+
+/// A reward granted (exactly once per promotion, subject, period and cycle).
+model PromotionReward {
+  id          String   @id @default(uuid()) @db.Uuid
+  promotionId String   @map("promotion_id") @db.Uuid
+  subjectId   String   @map("subject_id") @db.Uuid
+  periodKey   String   @map("period_key") @db.VarChar(10)
+  cycle       Int
+  description String   @db.VarChar(300)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([promotionId, subjectId, periodKey, cycle])
+  @@index([subjectId, createdAt])
+  @@map("promotion_rewards")
+}
+
+/// Temporary commission for a driver (promotion reward).
+model DriverCommissionOverride {
+  id          String   @id @default(uuid()) @db.Uuid
+  driverId    String   @map("driver_id") @db.Uuid
+  platformPct Decimal  @map("platform_pct") @db.Decimal(5, 4)
+  validUntil  DateTime @map("valid_until")
+  promotionId String?  @map("promotion_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([driverId, validUntil])
+  @@map("driver_commission_overrides")
+}
+
+/// Private-ride voucher ("carrera gratis hasta $X"), redeemed by
+/// dispatch-service when the ride completes.
+model RideVoucher {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  amount      Decimal   @db.Decimal(10, 2)
+  /// AVAILABLE | USED | EXPIRED
+  status      String    @default("AVAILABLE") @db.VarChar(20)
+  expiresAt   DateTime  @map("expires_at")
+  requestId   String?   @unique @map("request_id") @db.Uuid
+  usedAmount  Decimal?  @map("used_amount") @db.Decimal(10, 2)
+  usedAt      DateTime? @map("used_at")
+  promotionId String?   @map("promotion_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([userId, status])
+  @@map("ride_vouchers")
+}
+
+/// "Referir a un amigo": one shareable code per passenger (created on demand).
+model ReferralCode {
+  userId    String   @id @map("user_id") @db.Uuid
+  code      String   @unique @db.VarChar(12)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("referral_codes")
+}
+
+/// A passenger who entered a friend's code before their first trip. Both get
+/// wallet credit when the referred passenger completes that first trip.
+model Referral {
+  id             String    @id @default(uuid()) @db.Uuid
+  referrerId     String    @map("referrer_id") @db.Uuid
+  referredId     String    @unique @map("referred_id") @db.Uuid
+  code           String    @db.VarChar(12)
+  /// PENDING | REWARDED
+  status         String    @default("PENDING") @db.VarChar(20)
+  referrerReward Decimal?  @map("referrer_reward") @db.Decimal(10, 2)
+  referredReward Decimal?  @map("referred_reward") @db.Decimal(10, 2)
+  /// booking:<id> | ride:<id> that completed the first trip
+  rewardRef      String?   @map("reward_ref") @db.VarChar(100)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  rewardedAt     DateTime? @map("rewarded_at")
+
+  @@index([referrerId])
+  @@map("referrals")
+}
+
+/// Commission paid by a driver to Ruky (Panel → Comisiones); mirrored as a
+/// COMMISSION_PAYMENT ledger row that lowers the debt.
+model CommissionPayment {
+  id         String   @id @db.Uuid
+  driverId   String   @map("driver_id") @db.Uuid
+  amount     Decimal  @db.Decimal(14, 2)
+  /// CASH | TRANSFER
+  method     String   @db.VarChar(20)
+  reference  String?  @db.VarChar(80)
+  note       String?  @db.VarChar(300)
+  recordedBy String?  @map("recorded_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([driverId, createdAt])
+  @@map("commission_payments")
+}

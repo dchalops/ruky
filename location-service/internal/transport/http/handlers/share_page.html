@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Viaje compartido · Ruky</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --primary:#1A73E8; --ink:#151B2B; --muted:#6B7690; --bg:#F4F7FE; --ok:#1E9E5A; --bad:#E5394F; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  #map { position:absolute; inset:0; }
+  .card { position:absolute; left:12px; right:12px; bottom:12px; max-width:520px; margin:0 auto; background:#fff;
+          border-radius:18px; box-shadow:0 8px 30px rgba(0,0,0,.18); padding:16px 18px; z-index:1000; }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:800; color:var(--primary); font-size:14px; }
+  .brand .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 4px rgba(30,158,90,.18); }
+  .brand .dot.off { background:#B4BCCB; box-shadow:none; }
+  h1 { font-size:18px; margin:6px 0 2px; }
+  .status { font-weight:700; margin:2px 0 10px; }
+  .row { display:flex; gap:10px; align-items:flex-start; margin:6px 0; font-size:14px; }
+  .row .k { color:var(--muted); min-width:74px; }
+  .plate { font-family: ui-monospace, monospace; background:#FFF3D6; border:1px solid #F5C46B; border-radius:6px; padding:1px 6px; font-weight:700; }
+  .foot { margin-top:10px; font-size:12px; color:var(--muted); }
+  .msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:24px; z-index:1100; background:var(--bg); }
+  .msg[hidden] { display:none; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="card" id="card" hidden>
+  <div class="brand"><span class="dot" id="live"></span>Ruky · viaje compartido</div>
+  <h1 id="title">Viaje</h1>
+  <div class="status" id="status"></div>
+  <div class="row" id="rowDriver"><span class="k">Conductor</span><span id="driver"></span></div>
+  <div class="row" id="rowVehicle"><span class="k">Vehículo</span><span><span id="vehicle"></span> <span class="plate" id="plate"></span></span></div>
+  <div class="row" id="rowFrom"><span class="k">Desde</span><span id="from"></span></div>
+  <div class="row" id="rowTo"><span class="k">Hasta</span><span id="to"></span></div>
+  <div class="foot" id="foot"></div>
+</div>
+<div class="msg" id="msg"><div>Cargando el viaje…</div></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function () {
+  var api = location.pathname.replace(/\/view\/?$/, '');
+  var map = L.map('map', { zoomControl: false }).setView([-0.1807, -78.4678], 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '© colaboradores de OpenStreetMap'
+  }).addTo(map);
+
+  function pin(color, label) {
+    return L.divIcon({ className: '', iconSize: [22, 22], iconAnchor: [11, 11],
+      html: '<div title="' + label + '" style="width:22px;height:22px;border-radius:50%;background:#fff;border:6px solid ' + color + ';box-shadow:0 2px 6px rgba(0,0,0,.3)"></div>' });
+  }
+  var carIcon = L.divIcon({ className: '', iconSize: [38, 38], iconAnchor: [19, 19],
+    html: '<div style="width:38px;height:38px;border-radius:50%;background:#1A73E8;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(26,115,232,.5);border:3px solid #fff;font-size:20px">🚗</div>' });
+
+  var origin, dest, car, fitted = false;
+  function $(id) { return document.getElementById(id); }
+  function show(id, on) { $(id).style.display = on ? '' : 'none'; }
+  function ago(iso) {
+    var s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    return s < 60 ? 'hace ' + s + ' s' : 'hace ' + Math.round(s / 60) + ' min';
+  }
+
+  function render(d) {
+    $('msg').hidden = true; $('card').hidden = false;
+    $('title').textContent = (d.sharedBy ? d.sharedBy + ' comparte su viaje' : 'Viaje compartido') + (d.title ? ' · ' + d.title : '');
+    $('status').textContent = d.statusLabel || '';
+    $('status').style.color = d.ended ? 'var(--muted)' : 'var(--ok)';
+    $('driver').textContent = d.driverName || ''; show('rowDriver', !!d.driverName);
+    $('vehicle').textContent = d.vehicle || ''; $('plate').textContent = d.plate || '';
+    $('plate').style.display = d.plate ? '' : 'none'; show('rowVehicle', !!(d.vehicle || d.plate));
+    $('from').textContent = d.origin ? d.origin.label : ''; show('rowFrom', !!d.origin);
+    $('to').textContent = d.destination ? d.destination.label : ''; show('rowTo', !!d.destination);
+
+    if (d.origin && !origin) origin = L.marker([d.origin.lat, d.origin.lng], { icon: pin('#1E9E5A', 'Recogida') }).addTo(map);
+    if (d.destination && !dest) dest = L.marker([d.destination.lat, d.destination.lng], { icon: pin('#E5394F', 'Destino') }).addTo(map);
+
+    var live = !d.ended && d.driver;
+    $('live').className = live ? 'dot' : 'dot off';
+    if (d.driver && !d.ended) {
+      var ll = [d.driver.lat, d.driver.lng];
+      if (!car) car = L.marker(ll, { icon: carIcon, zIndexOffset: 1000 }).addTo(map); else car.setLatLng(ll);
+      $('foot').textContent = 'Ubicación del conductor actualizada ' + ago(d.driver.updatedAt) + '. Se actualiza sola.';
+    } else {
+      if (car) { map.removeLayer(car); car = null; }
+      $('foot').textContent = d.ended ? 'El viaje terminó. Este enlace ya no muestra la ubicación.'
+        : 'Aún no hay ubicación del conductor. Esta página se actualiza sola.';
+    }
+    if (!fitted) {
+      var pts = [];
+      if (origin) pts.push(origin.getLatLng()); if (dest) pts.push(dest.getLatLng()); if (car) pts.push(car.getLatLng());
+      if (pts.length) { map.fitBounds(L.latLngBounds(pts).pad(0.35)); fitted = true; }
+    }
+  }
+
+  function tick() {
+    fetch(api, { cache: 'no-store' }).then(function (r) {
+      if (r.status === 404) throw new Error('gone');
+      return r.json();
+    }).then(function (d) {
+      render(d);
+      if (!d.ended) setTimeout(tick, 5000);
+    }).catch(function (e) {
+      if (e.message === 'gone') {
+        $('card').hidden = true; $('msg').hidden = false;
+        $('msg').innerHTML = '<div><h2>Enlace no disponible</h2><p>Este enlace venció o el pasajero dejó de compartir su viaje.</p></div>';
+      } else {
+        setTimeout(tick, 8000);
+      }
+    });
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

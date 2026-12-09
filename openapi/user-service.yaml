@@ -1,0 +1,976 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — User Service API
+  version: 1.1.0
+  description: |
+    Perfiles de cliente y conductor, documentos y KYC del conductor, disponibilidad
+    operativa del conductor (online/offline), contactos de emergencia, ubicaciones
+    favoritas y métodos de pago tokenizados.
+
+    **Contrato:** JSON en camelCase (es el contrato que consumen ruky_app, ruky_driver
+    y admin-web). Errores en formato RFC 7807 `{ type, title, status, detail, instance }`.
+
+    **Identidad:** el `id` de todo perfil es el `users.id` de auth-service (claim `sub`
+    del JWT). Nombre, teléfono y email se copian desde auth-service
+    (`GET /api/v1/auth/me` con el token del llamante) la primera vez que se accede al
+    perfil; los perfiles se crean de forma perezosa en el primer acceso y también al
+    consumir `auth.events/user.registered`.
+
+    **Roles:** CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT y SERVICE (token de servicio
+    `{ sub: "admin-bff", role: "SERVICE" }` firmado con el mismo secreto; solo endpoints
+    staff de lectura, nunca mutaciones ni /users/me, /drivers/me). Las cuentas suspendidas
+    (`suspended:{userId}` en Redis) y los tokens revocados (`bl:{jti}`) reciben 401.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3002
+    description: Desarrollo local (directo)
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong; rutas /api/v1/users y /api/v1/drivers)
+
+tags:
+  - name: ClientProfile
+  - name: DriverProfile
+  - name: DriverDocuments
+  - name: DriverAvailability
+  - name: DriverAdmin
+  - name: KYC
+  - name: EmergencyContacts
+  - name: FavoriteLocations
+  - name: PaymentMethods
+  - name: Health
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Health ────────────────────────────────────────────────
+  /health:
+    get:
+      operationId: health
+      tags: [Health]
+      security: []
+      summary: Liveness / readiness (DB + Redis)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example: { status: ok, service: user-service, checks: { database: true, redis: true, rabbitmq: true } }
+        "503": { description: Dependencia caída (status=degraded) }
+
+  # ─── Client profile (ruky_app) ─────────────────────────────
+  /api/v1/users/me:
+    get:
+      operationId: getMyClientProfile
+      tags: [ClientProfile]
+      summary: Perfil del pasajero autenticado (se crea en el primer acceso)
+      x-roles: [CLIENT]
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/ClientProfile" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    patch:
+      operationId: updateMyClientProfile
+      tags: [ClientProfile]
+      summary: Actualizar nombre, apellido, email y bio (publica user.profile_updated)
+      x-roles: [CLIENT]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateClientProfileRequest" }
+            example: { firstName: María, lastName: Pérez, email: maria@example.com }
+      responses:
+        "200":
+          description: Perfil actualizado
+          content: { application/json: { schema: { $ref: "#/components/schemas/ClientProfile" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      operationId: requestAccountDeletion
+      tags: [ClientProfile]
+      summary: Solicitar eliminación de cuenta (derecho al olvido)
+      description: |
+        Marca `deletionRequestedAt`; tras el periodo de gracia (`ACCOUNT_DELETION_GRACE_DAYS`,
+        7 por defecto) un worker anonimiza el perfil y publica `user.anonymized`.
+        Idempotente. Publica `user.deletion_requested`.
+      x-roles: [CLIENT]
+      responses:
+        "202":
+          description: Solicitud registrada
+          content:
+            application/json:
+              example: { status: DELETION_REQUESTED, deletionRequestedAt: "2026-11-17T10:00:00.000Z", scheduledDeletionAt: "2026-11-24T10:00:00.000Z" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/users/me/deletion/cancel:
+    post:
+      operationId: cancelAccountDeletion
+      tags: [ClientProfile]
+      summary: Cancelar la eliminación durante el periodo de gracia (publica user.deletion_cancelled)
+      x-roles: [CLIENT]
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/ClientProfile" } } }
+
+  /api/v1/users/me/avatar:
+    post:
+      operationId: uploadClientAvatar
+      tags: [ClientProfile]
+      summary: Subir foto de perfil
+      description: Campo multipart `avatar`. JPG, PNG o WebP (detectado por contenido), máx. 5 MB.
+      x-roles: [CLIENT]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar: { type: string, format: binary }
+      responses:
+        "200":
+          description: Avatar actualizado
+          content:
+            application/json:
+              example: { avatarUrl: "/api/v1/users/avatars/5b0c1c9e-0d7e-4a8f-9b0e-0f6c2b9d6a11.jpg" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/v1/users/me/fcm-token:
+    post:
+      operationId: registerClientFcmToken
+      tags: [ClientProfile]
+      summary: Registrar token FCM (se reenvía a notification-service /internal/device-tokens)
+      x-roles: [CLIENT]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FcmTokenRequest" }
+      responses:
+        "204": { description: Registrado }
+
+  /api/v1/users/avatars/{file}:
+    get:
+      operationId: getAvatarFile
+      tags: [ClientProfile]
+      security: []
+      summary: Archivo de avatar (público, servido estáticamente)
+      parameters:
+        - { name: file, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Imagen }
+        "404": { description: No existe }
+
+  /api/v1/users/clients/{id}:
+    get:
+      operationId: getClientProfileById
+      tags: [ClientProfile]
+      summary: Perfil de cliente por ID (registra acceso en pii_access_log)
+      x-roles: [ADMIN, SUPER_ADMIN, SUPPORT, SERVICE]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/ClientProfile" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/clients/{id}/rating:
+    patch:
+      operationId: updateClientRating
+      tags: [ClientProfile]
+      summary: Fijar calificación promedio / total de viajes del cliente
+      description: |
+        Normalmente no es necesario: user-service mantiene el promedio consumiendo
+        `rating.events/rating.created`.
+      x-roles: [ADMIN, SUPER_ADMIN]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UpdateRatingRequest" } } }
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/ClientProfile" } } }
+
+  # ─── Emergency contacts / favorites / payment methods ──────
+  /api/v1/users/me/emergency-contacts:
+    get:
+      operationId: listEmergencyContacts
+      tags: [EmergencyContacts]
+      x-roles: [CLIENT, DRIVER]
+      summary: Listar contactos de emergencia (primario primero)
+      responses:
+        "200":
+          description: Lista
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/EmergencyContact" } }
+    post:
+      operationId: addEmergencyContact
+      tags: [EmergencyContacts]
+      x-roles: [CLIENT, DRIVER]
+      summary: Agregar contacto (máx. 5; el primero siempre es primario)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateEmergencyContactRequest" }
+            example: { name: Ana Pérez, phone: "+593991234567", relationship: Madre, isPrimary: true }
+      responses:
+        "201":
+          description: Creado
+          content: { application/json: { schema: { $ref: "#/components/schemas/EmergencyContact" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { description: EMERGENCY_CONTACTS_LIMIT }
+
+  /api/v1/users/me/emergency-contacts/{id}:
+    delete:
+      operationId: removeEmergencyContact
+      tags: [EmergencyContacts]
+      x-roles: [CLIENT, DRIVER]
+      summary: Eliminar contacto (si era primario se promueve el más antiguo)
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "204": { description: Eliminado }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/me/favorites:
+    get:
+      operationId: listFavoriteLocations
+      tags: [FavoriteLocations]
+      x-roles: [CLIENT, DRIVER]
+      summary: Listar ubicaciones favoritas
+      responses:
+        "200":
+          description: Lista
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/FavoriteLocation" } }
+    post:
+      operationId: addFavoriteLocation
+      tags: [FavoriteLocations]
+      x-roles: [CLIENT, DRIVER]
+      summary: Agregar ubicación favorita (máx. 20)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateFavoriteRequest" }
+            example: { label: Casa, address: "Av. Amazonas N34-120, Quito", lat: -0.180653, lng: -78.467834 }
+      responses:
+        "201":
+          description: Creada
+          content: { application/json: { schema: { $ref: "#/components/schemas/FavoriteLocation" } } }
+        "409": { description: FAVORITES_LIMIT }
+
+  /api/v1/users/me/favorites/{id}:
+    delete:
+      operationId: removeFavoriteLocation
+      tags: [FavoriteLocations]
+      x-roles: [CLIENT, DRIVER]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "204": { description: Eliminada }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/me/payment-methods:
+    get:
+      operationId: listPaymentMethods
+      tags: [PaymentMethods]
+      x-roles: [CLIENT]
+      summary: Listar métodos de pago tokenizados (el token nunca se devuelve)
+      responses:
+        "200":
+          description: Lista
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } }
+    post:
+      operationId: registerPaymentMethod
+      tags: [PaymentMethods]
+      x-roles: [CLIENT]
+      summary: Registrar token de pasarela (el primero queda como predeterminado)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/CreatePaymentMethodRequest" } } }
+      responses:
+        "201":
+          description: Creado
+          content: { application/json: { schema: { $ref: "#/components/schemas/PaymentMethod" } } }
+
+  /api/v1/users/me/payment-methods/{id}:
+    delete:
+      operationId: removePaymentMethod
+      tags: [PaymentMethods]
+      x-roles: [CLIENT]
+      summary: Soft delete
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "204": { description: Eliminado }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/me/payment-methods/{id}/default:
+    patch:
+      operationId: setDefaultPaymentMethod
+      tags: [PaymentMethods]
+      x-roles: [CLIENT]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "200":
+          description: Actualizado
+          content: { application/json: { schema: { $ref: "#/components/schemas/PaymentMethod" } } }
+
+  # ─── Driver self-service (ruky_driver) ─────────────────────
+  /api/v1/drivers/me:
+    get:
+      operationId: getMyDriverProfile
+      tags: [DriverProfile]
+      x-roles: [DRIVER]
+      summary: Perfil del conductor autenticado (se crea en el primer acceso)
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverProfile" } } }
+    patch:
+      operationId: updateMyDriverProfile
+      tags: [DriverProfile]
+      x-roles: [DRIVER]
+      summary: Actualizar datos editables (publica user.profile_updated)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UpdateDriverProfileRequest" } } }
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverProfile" } } }
+
+  /api/v1/drivers/me/avatar:
+    post:
+      operationId: uploadDriverAvatar
+      tags: [DriverProfile]
+      x-roles: [DRIVER]
+      summary: Subir foto de perfil (campo `avatar`)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: object, required: [avatar], properties: { avatar: { type: string, format: binary } } }
+      responses:
+        "200": { description: "{ avatarUrl }" }
+
+  /api/v1/drivers/me/fcm-token:
+    post:
+      operationId: registerDriverFcmToken
+      tags: [DriverProfile]
+      x-roles: [DRIVER]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/FcmTokenRequest" } } }
+      responses:
+        "204": { description: Registrado }
+
+  /api/v1/drivers/me/vehicle:
+    get:
+      operationId: getMyVehicle
+      tags: [DriverProfile]
+      x-roles: [DRIVER]
+      summary: Vehículo asignado (catalog-service GET /api/v1/vehicles/me con el token del conductor)
+      responses:
+        "200":
+          description: Vehículo
+          content: { application/json: { schema: { $ref: "#/components/schemas/Vehicle" } } }
+        "404": { description: VEHICLE_NOT_ASSIGNED }
+        "502": { description: CATALOG_UNAVAILABLE }
+
+  /api/v1/drivers/me/documents:
+    get:
+      operationId: listMyDocuments
+      tags: [DriverDocuments]
+      x-roles: [DRIVER]
+      summary: Documentos (último por tipo; arreglo plano, URLs firmadas)
+      responses:
+        "200":
+          description: Documentos
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/DriverDocument" } }
+    post:
+      operationId: uploadDocument
+      tags: [DriverDocuments]
+      x-roles: [DRIVER]
+      summary: Subir documento para KYC
+      description: |
+        Multipart: `type` (DriverDocType), `file` (JPG, PNG o PDF detectado por contenido,
+        máx. 5 MB) y opcional `expiryDate` (YYYY-MM-DD). Errores: DOCUMENT_INVALID_TYPE,
+        INVALID_FILE_TYPE, FILE_TOO_LARGE, FILE_REQUIRED, DOCUMENT_PENDING_REVIEW (409),
+        DOCUMENT_ALREADY_APPROVED (409). Publica `driver.document_uploaded` y recalcula el KYC.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [type, file]
+              properties:
+                type: { $ref: "#/components/schemas/DriverDocType" }
+                file: { type: string, format: binary }
+                expiryDate: { type: string, format: date }
+      responses:
+        "201":
+          description: Documento subido (PENDING)
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverDocument" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/drivers/me/kyc:
+    get:
+      operationId: getMyKyc
+      tags: [KYC]
+      x-roles: [DRIVER]
+      responses:
+        "200":
+          description: Estado KYC
+          content: { application/json: { schema: { $ref: "#/components/schemas/KycView" } } }
+
+  /api/v1/drivers/me/status:
+    get:
+      operationId: getMyDriverStatus
+      tags: [DriverAvailability]
+      x-roles: [DRIVER]
+      responses:
+        "200":
+          description: Estado operativo
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverStatus" } } }
+
+  /api/v1/drivers/me/online:
+    post:
+      operationId: goOnline
+      tags: [DriverAvailability]
+      x-roles: [DRIVER]
+      summary: Conectarse
+      description: |
+        Requiere KYC APPROVED, documentos requeridos vigentes, cuenta ACTIVE y sin eliminación
+        pendiente. Pone `status=ONLINE`, escribe `driver:availability:{id}` en Redis y publica
+        `driver.online`. Idempotente. Para ser despachable el conductor además debe enviar
+        pings a location-service (`POST /api/v1/locations/ping`).
+      responses:
+        "200":
+          description: Estado
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverStatus" } } }
+        "403": { description: KYC_NOT_APPROVED | DOCUMENTS_EXPIRED | ACCOUNT_SUSPENDED | ACCOUNT_DELETION_PENDING }
+
+  /api/v1/drivers/me/offline:
+    post:
+      operationId: goOffline
+      tags: [DriverAvailability]
+      x-roles: [DRIVER]
+      summary: Desconectarse
+      description: |
+        `status=OFFLINE`; elimina `driver:availability:{id}`, `driver:status:{id}` y la entrada
+        del GEO set `drivers:online` (sale de inmediato del despacho) y publica `driver.offline`.
+      responses:
+        "200":
+          description: Estado
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverStatus" } } }
+        "409": { description: DRIVER_ON_TRIP }
+
+  /api/v1/drivers/count:
+    get:
+      operationId: countDrivers
+      tags: [DriverAvailability]
+      x-roles: [ADMIN, SUPER_ADMIN, SUPPORT, SERVICE]
+      summary: Conductores por estado operativo (KPI del dashboard de admin-bff)
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DriverOnlineStatus" } }
+      responses:
+        "200":
+          description: Conteo
+          content: { application/json: { example: { status: ONLINE, count: 12 } } }
+
+  # ─── Staff driver management (admin-bff) ───────────────────
+  /api/v1/users/drivers:
+    get:
+      operationId: listDrivers
+      tags: [DriverAdmin]
+      x-roles: [ADMIN, SUPER_ADMIN, SERVICE]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, SUSPENDED, INACTIVE] } }
+        - { name: kycStatus, in: query, schema: { $ref: "#/components/schemas/KycStatus" } }
+        - { name: onlineStatus, in: query, schema: { $ref: "#/components/schemas/DriverOnlineStatus" } }
+        - { name: sortField, in: query, schema: { type: string, enum: [firstName, lastName, rating, totalTrips, createdAt] } }
+        - { name: sortDir, in: query, schema: { type: string, enum: [asc, desc] } }
+      responses:
+        "200":
+          description: Página
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/DriverProfile" } }
+                  total: { type: integer }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  totalPages: { type: integer }
+
+  /api/v1/users/drivers/{id}:
+    get:
+      operationId: getDriverById
+      tags: [DriverAdmin]
+      x-roles: [ADMIN, SUPER_ADMIN, SERVICE]
+      summary: Detalle (registra acceso en pii_access_log)
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverProfile" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/users/drivers/{id}/documents:
+    get:
+      operationId: listDriverDocuments
+      tags: [DriverAdmin]
+      x-roles: [ADMIN, SUPER_ADMIN, SERVICE]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "200":
+          description: Documentos (último por tipo)
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/DriverDocument" } }
+
+  /api/v1/users/drivers/{id}/documents/{docId}/review:
+    post:
+      operationId: reviewDocument
+      tags: [DriverAdmin]
+      x-roles: [SUPER_ADMIN]
+      summary: Aprobar / rechazar documento
+      description: |
+        `reason` es obligatorio al rechazar (se devuelve como `rejectionReason`). Opcionalmente
+        fija `expiryDate`. Publica `driver.document_reviewed`, recalcula el KYC
+        (`driver.kyc_status_changed`) y si el conductor pierde la aprobación lo desconecta.
+      parameters:
+        - { $ref: "#/components/parameters/IdParam" }
+        - { name: docId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewDocumentRequest" }
+            example: { status: REJECTED, reason: Foto borrosa }
+      responses:
+        "200":
+          description: Documento revisado
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverDocument" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: DOCUMENT_ALREADY_REVIEWED }
+
+  /api/v1/users/drivers/documents/{docId}:
+    get:
+      operationId: getDocumentById
+      tags: [DriverAdmin]
+      x-roles: [ADMIN, SUPER_ADMIN, SERVICE]
+      parameters:
+        - { name: docId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Documento
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverDocument" } } }
+
+  /api/v1/users/drivers/documents/{docId}/file:
+    get:
+      operationId: downloadDocument
+      tags: [DriverDocuments]
+      security: []
+      summary: Descarga mediante URL firmada (HMAC, `FILE_URL_TTL_SECONDS`, 15 min por defecto)
+      parameters:
+        - { name: docId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: exp, in: query, required: true, schema: { type: integer } }
+        - { name: sig, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Archivo (image/jpeg, image/png o application/pdf) }
+        "403": { description: INVALID_SIGNATURE }
+
+  /api/v1/users/drivers/{id}/kyc:
+    get:
+      operationId: getKycStatus
+      tags: [KYC]
+      x-roles: [ADMIN, SUPER_ADMIN, SERVICE]
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      responses:
+        "200":
+          description: Estado KYC
+          content: { application/json: { schema: { $ref: "#/components/schemas/KycView" } } }
+
+  /api/v1/users/drivers/{id}/kyc/review:
+    post:
+      operationId: reviewKyc
+      tags: [KYC]
+      x-roles: [SUPER_ADMIN]
+      summary: Decisión KYC manual (vale hasta el próximo cambio de documentos)
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewKycRequest" }
+      responses:
+        "200":
+          description: Estado KYC
+          content: { application/json: { schema: { $ref: "#/components/schemas/KycView" } } }
+        "409": { description: KYC_ALREADY_REVIEWED }
+
+  /api/v1/users/drivers/{id}/status:
+    patch:
+      operationId: updateDriverStatus
+      tags: [DriverAdmin]
+      x-roles: [SUPER_ADMIN]
+      summary: Cambiar estado operativo (OFFLINE fuerza la salida del despacho)
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [onlineStatus]
+              properties:
+                onlineStatus: { $ref: "#/components/schemas/DriverOnlineStatus" }
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverProfile" } } }
+
+  /api/v1/users/drivers/{id}/rating:
+    patch:
+      operationId: updateDriverRating
+      tags: [DriverAdmin]
+      x-roles: [SUPER_ADMIN]
+      summary: Fijar calificación (normalmente se mantiene vía rating.events/rating.created)
+      parameters: [{ $ref: "#/components/parameters/IdParam" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UpdateRatingRequest" } } }
+      responses:
+        "200":
+          description: Perfil
+          content: { application/json: { schema: { $ref: "#/components/schemas/DriverProfile" } } }
+
+# ═══════════════════════════════════════════════════════════════
+# EVENTS (exchange `user.events`, topic, JSON camelCase + occurredAt)
+#   user.profile_updated      { userId, role, firstName?, lastName?, email?, avatarUrl? }
+#   user.deletion_requested   { userId, role, requestedAt, scheduledFor }
+#   user.deletion_cancelled   { userId, role }
+#   user.anonymized           { userId, role }
+#   driver.online             { driverId, vehicleId, at }
+#   driver.offline            { driverId, reason, at }   reason: DRIVER_REQUEST | NO_LOCATION_PINGS | ACCOUNT_SUSPENDED | ACCOUNT_DELETION | KYC_REVOKED | ADMIN
+#   driver.status_changed     { driverId, oldStatus, newStatus, at }
+#   driver.document_uploaded  { driverId, documentId, type }
+#   driver.document_reviewed  { driverId, documentId, type, status, reason, reviewedBy }
+#   driver.kyc_status_changed { driverId, oldStatus, newStatus, reviewedBy, note }
+# CONSUMED
+#   auth.events/user.registered, auth.events/user.status_changed,
+#   location.events/location.driver_went_offline (GPS_TTL_EXPIRED: idle ONLINE/ON_BREAK → OFFLINE;
+#     ON_TRIP or payload with tripInstanceId/requestId → status and availability kept, gap recorded
+#     in lastSeenAt/lastLatitude/lastLongitude; trip handling is booking-service's driver.gps_timeout),
+#   rating.events/rating.created
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "Access token de auth-service (HS256; claims sub, role, jti; 15 min)"
+
+  parameters:
+    IdParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Validación fallida
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unauthorized:
+      description: Token ausente, inválido, revocado o cuenta suspendida
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden:
+      description: Rol no autorizado
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Recurso no encontrado
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Conflict:
+      description: Conflicto de estado
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        type: { type: string, example: PROFILE_NOT_FOUND }
+        title: { type: string }
+        status: { type: integer }
+        detail: { oneOf: [{ type: string }, { type: array, items: { type: string } }] }
+        instance: { type: string }
+
+    DriverDocType:
+      type: string
+      description: Los 6 primeros son los requeridos por defecto (REQUIRED_DRIVER_DOCUMENTS)
+      enum: [LICENSE, ID_CARD, VEHICLE_REGISTRATION, INSURANCE, CRIMINAL_RECORD, PHOTO, SOAT, TECHNICAL_INSPECTION, ID_FRONT, ID_BACK, SELFIE_KYC]
+    DriverOnlineStatus:
+      type: string
+      enum: [OFFLINE, ONLINE, ON_TRIP, ON_BREAK]
+    KycStatus:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED]
+
+    ClientProfile:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        role: { type: string, example: CLIENT }
+        phone: { type: string, example: "+593991234567" }
+        firstName: { type: [string, "null"] }
+        lastName: { type: [string, "null"] }
+        email: { type: [string, "null"] }
+        avatarUrl: { type: [string, "null"], description: Relativa a la URL base de la API salvo que PUBLIC_FILES_BASE_URL esté configurada }
+        bio: { type: [string, "null"] }
+        isProfileComplete: { type: boolean, description: firstName y lastName presentes }
+        ratingAsClient: { type: number, example: 4.85 }
+        totalTrips: { type: integer }
+        accountStatus: { type: string, example: ACTIVE }
+        deletionRequestedAt: { type: [string, "null"], format: date-time }
+        scheduledDeletionAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    UpdateClientProfileRequest:
+      type: object
+      properties:
+        firstName: { type: string, maxLength: 100 }
+        lastName: { type: string, maxLength: 100 }
+        email: { type: string, format: email }
+        bio: { type: string, maxLength: 500 }
+
+    UpdateDriverProfileRequest:
+      allOf:
+        - $ref: "#/components/schemas/UpdateClientProfileRequest"
+        - type: object
+          properties:
+            licenseNumber: { type: string, maxLength: 30 }
+            licenseExpiry: { type: string, format: date }
+
+    FcmTokenRequest:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, minLength: 10, maxLength: 300 }
+        platform: { type: string, enum: [ANDROID, IOS, WEB] }
+
+    UpdateRatingRequest:
+      type: object
+      required: [rating]
+      properties:
+        rating: { type: number, minimum: 1, maximum: 5 }
+        totalTrips: { type: integer, minimum: 0 }
+
+    DriverProfile:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        role: { type: string, example: DRIVER }
+        phone: { type: string }
+        firstName: { type: string }
+        lastName: { type: string }
+        email: { type: [string, "null"] }
+        avatarUrl: { type: [string, "null"] }
+        bio: { type: [string, "null"] }
+        licenseNumber: { type: [string, "null"] }
+        licenseExpiry: { type: [string, "null"], format: date }
+        kycStatus: { $ref: "#/components/schemas/KycStatus" }
+        rating: { type: number, example: 4.92 }
+        totalTrips: { type: integer }
+        balance: { type: number }
+        status: { type: string, enum: [ACTIVE, SUSPENDED, INACTIVE], description: Estado de cuenta (admin-web) }
+        accountStatus: { type: string, description: Estado de cuenta de auth-service (ACTIVE, SUSPENDED, PENDING_VERIFICATION, DELETED) }
+        onlineStatus: { $ref: "#/components/schemas/DriverOnlineStatus" }
+        isOnline: { type: boolean }
+        onlineSince: { type: [string, "null"], format: date-time }
+        lastLatitude: { type: [number, "null"] }
+        lastLongitude: { type: [number, "null"] }
+        lastSeenAt: { type: [string, "null"], format: date-time }
+        vehicleId: { type: [string, "null"], format: uuid }
+        vehiclePlate: { type: [string, "null"], description: "catalog `plate` (/vehicles/me para el propio conductor; /vehicles/by-driver/:id con token SERVICE para staff)" }
+        vehicleModel: { type: [string, "null"] }
+        categoryId: { type: [string, "null"], format: uuid }
+        categoryName: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Vehicle:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        plate: { type: string, example: PBA-1234 }
+        vehiclePlate: { type: string, description: Alias de plate }
+        brand: { type: string, example: Toyota }
+        model: { type: string, example: Toyota Corolla, description: marca + modelo }
+        year: { type: integer }
+        color: { type: string }
+        capacity: { type: integer }
+        categoryId: { type: string, description: '"" si no tiene categoría' }
+        categoryName: { type: string }
+        status: { type: string, enum: [ACTIVE, MAINTENANCE, RETIRED] }
+        photoUrl: { type: [string, "null"] }
+        soatExpiresAt: { type: [string, "null"] }
+        rtmExpiresAt: { type: [string, "null"] }
+
+    DriverDocument:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        driverId: { type: string, format: uuid }
+        type: { $ref: "#/components/schemas/DriverDocType" }
+        status: { type: string, enum: [PENDING, APPROVED, REJECTED, EXPIRED], description: EXPIRED = aprobado con expiresAt vencido }
+        fileUrl: { type: string, description: URL firmada de corta duración }
+        mimeType: { type: string }
+        sizeBytes: { type: integer }
+        rejectionReason: { type: [string, "null"] }
+        reviewNote: { type: [string, "null"] }
+        reviewedBy: { type: [string, "null"], format: uuid }
+        uploadedAt: { type: string, format: date-time }
+        reviewedAt: { type: [string, "null"], format: date-time }
+        expiresAt: { type: [string, "null"], format: date }
+
+    ReviewDocumentRequest:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [APPROVED, REJECTED] }
+        reason: { type: string, maxLength: 500, description: Obligatorio si status=REJECTED }
+        expiryDate: { type: string, format: date }
+
+    KycView:
+      type: object
+      properties:
+        driverId: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/KycStatus" }
+        reviewedBy: { type: [string, "null"], format: uuid }
+        note: { type: [string, "null"] }
+        requiredDocuments:
+          type: array
+          items:
+            type: object
+            properties:
+              type: { $ref: "#/components/schemas/DriverDocType" }
+              status: { type: string, enum: [NOT_UPLOADED, PENDING, APPROVED, REJECTED, EXPIRED] }
+              documentId: { type: [string, "null"], format: uuid }
+        createdAt: { type: [string, "null"], format: date-time }
+        updatedAt: { type: [string, "null"], format: date-time }
+
+    ReviewKycRequest:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [APPROVED, REJECTED] }
+        note: { type: string, maxLength: 1000 }
+
+    DriverStatus:
+      type: object
+      properties:
+        isOnline: { type: boolean }
+        status: { $ref: "#/components/schemas/DriverOnlineStatus" }
+        onlineSince: { type: [string, "null"], format: date-time }
+        lastSeenAt: { type: [string, "null"], format: date-time }
+        earningsToday: { type: number, description: "Aún 0: pendiente de agregación con payment-service" }
+        tripsToday: { type: integer, description: "Aún 0" }
+        kycStatus: { $ref: "#/components/schemas/KycStatus", description: Solo en GET /status }
+        canGoOnline: { type: boolean, description: Solo en GET /status }
+
+    EmergencyContact:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        phone: { type: string }
+        relationship: { type: string }
+        isPrimary: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    CreateEmergencyContactRequest:
+      type: object
+      required: [name, phone]
+      properties:
+        name: { type: string, maxLength: 150 }
+        phone: { type: string, description: 7-15 dígitos tras quitar espacios/guiones; E.164 recomendado }
+        relationship: { type: string, maxLength: 50 }
+        isPrimary: { type: boolean }
+
+    FavoriteLocation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: string }
+        address: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        createdAt: { type: string, format: date-time }
+
+    CreateFavoriteRequest:
+      type: object
+      required: [label, address, lat, lng]
+      properties:
+        label: { type: string, maxLength: 50 }
+        address: { type: string, maxLength: 500 }
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lng: { type: number, minimum: -180, maximum: 180 }
+
+    PaymentMethod:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, example: card }
+        gateway: { type: string, enum: [STRIPE, MERCADOPAGO, CULQI, NIUBIZ] }
+        last4: { type: string }
+        brand: { type: string }
+        expiryMonth: { type: [integer, "null"] }
+        expiryYear: { type: [integer, "null"] }
+        isDefault: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    CreatePaymentMethodRequest:
+      type: object
+      required: [gateway, token]
+      properties:
+        gateway: { type: string, enum: [STRIPE, MERCADOPAGO, CULQI, NIUBIZ] }
+        token: { type: string, description: Token opaco de la pasarela (nunca el PAN) }
+        last4: { type: string, pattern: '^\d{4}$' }
+        brand: { type: string }
+        expiryMonth: { type: integer, minimum: 1, maximum: 12 }
+        expiryYear: { type: integer }
+        isDefault: { type: boolean }

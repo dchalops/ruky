@@ -1,0 +1,105 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Rating {
+  id         String   @id @default(uuid()) @db.Uuid
+  bookingId  String   @map("booking_id") @db.Uuid
+  fromUserId String   @map("from_user_id") @db.Uuid
+  toUserId   String   @map("to_user_id") @db.Uuid
+  roleRated  String   @map("role_rated") @db.VarChar(10)
+  score      Int      @db.SmallInt
+  comment    String?  @db.VarChar(1000)
+  tipAmount  Decimal  @default(0) @map("tip_amount") @db.Decimal(14, 4)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@unique([bookingId, fromUserId], map: "idx_rat_booking_direction")
+  @@index([toUserId, createdAt(sort: Desc)])
+  @@index([fromUserId, createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@map("ratings")
+}
+
+model Report {
+  id             String    @id @default(uuid()) @db.Uuid
+  fromUserId     String    @map("from_user_id") @db.Uuid
+  reportedUserId String    @map("reported_user_id") @db.Uuid
+  bookingId      String?   @map("booking_id") @db.Uuid
+  category       String    @db.VarChar(30)
+  description    String
+  status         String    @default("OPEN") @db.VarChar(20)
+  resolution     String?
+  assignedTo     String?   @map("assigned_to") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([reportedUserId, status])
+  @@index([status])
+  @@index([assignedTo])
+  @@index([bookingId])
+  @@map("reports")
+}
+
+model UserBlock {
+  id        String   @id @default(uuid()) @db.Uuid
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  reason    String?  @db.VarChar(100)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([blockerId, blockedId])
+  @@index([blockerId])
+  @@index([blockedId])
+  @@map("user_blocks")
+}
+
+// ─── Support tickets (user ↔ staff help desk) ─────────────────────
+// status:   OPEN | IN_REVIEW | CLOSED
+// priority: LOW | MEDIUM | HIGH | URGENT
+// userName/senderName are display-name snapshots taken at write time
+// (auth-service owns the user profile).
+
+model SupportTicket {
+  id            String    @id @default(uuid()) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  userName      String?   @map("user_name") @db.VarChar(150)
+  userRole      String    @map("user_role") @db.VarChar(20)
+  subject       String    @db.VarChar(200)
+  category      String?   @db.VarChar(30)
+  bookingId     String?   @map("booking_id") @db.Uuid
+  status        String    @default("OPEN") @db.VarChar(20)
+  priority      String    @default("MEDIUM") @db.VarChar(10)
+  assignedTo    String?   @map("assigned_to") @db.Uuid
+  closedAt      DateTime? @map("closed_at")
+  lastMessageAt DateTime? @map("last_message_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  messages SupportTicketMessage[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([assignedTo])
+  @@map("support_tickets")
+}
+
+model SupportTicketMessage {
+  id         String   @id @default(uuid()) @db.Uuid
+  ticketId   String   @map("ticket_id") @db.Uuid
+  senderId   String   @map("sender_id") @db.Uuid
+  senderName String?  @map("sender_name") @db.VarChar(150)
+  senderRole String   @map("sender_role") @db.VarChar(10)
+  content    String
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+  @@map("support_ticket_messages")
+}

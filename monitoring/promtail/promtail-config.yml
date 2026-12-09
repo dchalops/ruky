@@ -1,0 +1,68 @@
+# Promtail configuration for Ruky ride-sharing platform
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+    batchwait: 1s
+    batchsize: 1048576
+    timeout: 10s
+
+scrape_configs:
+  # -------------------------------------------------------------------------
+  # Docker container logs
+  # -------------------------------------------------------------------------
+  - job_name: docker
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: docker
+          __path__: /var/lib/docker/containers/*/*-json.log
+
+    pipeline_stages:
+      # Parse Docker JSON log format
+      - docker: {}
+
+      # Extract service name from container name
+      # Docker Compose names containers as: <project>-<service>-<replica>
+      - regex:
+          expression: "^/?(?P<project>[a-zA-Z0-9_-]+)-(?P<service>[a-zA-Z0-9_-]+)-(?P<replica>[0-9]+)$"
+          source: container_name
+
+      # Promote extracted service label
+      - labels:
+          service:
+
+      # Drop health check logs to reduce noise
+      - match:
+          selector: '{job="docker"}'
+          stages:
+            - regex:
+                expression: ".*(GET\\s+/health|GET\\s+/api/v1/health|GET\\s+/status|healthcheck).*"
+            - drop:
+                expression: ".*(GET\\s+/health|GET\\s+/api/v1/health|GET\\s+/status|healthcheck).*"
+                drop_counter_reason: health_check
+
+      # Parse log level from JSON-structured logs
+      - regex:
+          expression: '"level":\\s*"(?P<level>[a-zA-Z]+)"'
+
+      - labels:
+          level:
+
+      # Add a timestamp from the log line when available
+      - regex:
+          expression: '"time":\\s*"(?P<timestamp>[^"]+)"'
+
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+          fallback_formats:
+            - "2006-01-02T15:04:05Z07:00"
+            - "2006-01-02T15:04:05.000Z"

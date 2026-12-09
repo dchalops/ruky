@@ -1,0 +1,1553 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Rating Service API
+  version: 1.0.0
+  description: |
+    Calificaciones, reportes y bloqueos de la plataforma Ruky.
+    Calificación bidireccional cliente↔conductor, reportes de incidentes
+    y bloqueos entre usuarios para impedir asignaciones futuras.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3010
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Ratings
+    description: Calificaciones bidireccionales entre clientes y conductores
+  - name: Reports
+    description: Reportes de incidentes y comportamiento inadecuado
+  - name: Blocks
+    description: Bloqueos entre usuarios (impide asignación futura)
+  - name: Support
+    description: Tickets de soporte del usuario (cliente/conductor)
+  - name: AdminSupport
+    description: Gestión de tickets de soporte por el staff (ADMIN, SUPER_ADMIN, SUPPORT)
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Ratings ────────────────────────────────────────────────
+  /api/v1/ratings:
+    post:
+      operationId: submitRating
+      tags: [Ratings]
+      summary: Enviar calificación después de un viaje
+      description: |
+        Permite a un CLIENT o DRIVER calificar a su contraparte tras completar un viaje.
+        `toUserId` y `roleRated` son opcionales: se derivan del booking (el pasajero
+        califica al conductor → DRIVER; el conductor califica al pasajero → CLIENT).
+        El JWT del llamante se reenvía a booking-service para leer el booking.
+        Solo se puede calificar una vez por booking por dirección (from→to).
+        La calificación debe realizarse dentro de las 48 horas posteriores a la finalización del viaje.
+        Tras guardar, publica un evento para actualizar el promedio del usuario en user-service.
+        Errores de negocio: BOOKING_NOT_FOUND, ALREADY_RATED, RATING_WINDOW_EXPIRED,
+        INVALID_RATING_TARGET, TRIP_NOT_COMPLETED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitRatingRequest"
+            example:
+              bookingId: "b50e8400-e29b-41d4-a716-446655440010"
+              score: 5
+              comment: "Excelente servicio, muy puntual"
+              tipAmount: 1
+      responses:
+        "201":
+          description: Calificación registrada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Rating"
+              example:
+                id: "a10e8400-e29b-41d4-a716-446655440020"
+                bookingId: "b50e8400-e29b-41d4-a716-446655440010"
+                fromUserId: "550e8400-e29b-41d4-a716-446655440000"
+                toUserId: "660e8400-e29b-41d4-a716-446655440001"
+                roleRated: "DRIVER"
+                score: 5
+                comment: "Excelente servicio, muy puntual"
+                tipAmount: 1
+                createdAt: "2026-05-06T15:30:00.000Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Booking no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Booking no encontrado
+                status: 404
+                detail: "No existe un booking con el ID proporcionado"
+                instance: "/api/v1/ratings"
+        "409":
+          description: Ya se calificó este booking en esta dirección
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ALREADY_RATED
+                title: Calificación duplicada
+                status: 409
+                detail: "Ya has calificado este viaje"
+                instance: "/api/v1/ratings"
+        "422":
+          description: Regla de negocio no cumplida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                window_expired:
+                  summary: Ventana de calificación expirada
+                  value:
+                    type: RATING_WINDOW_EXPIRED
+                    title: Ventana de calificación expirada
+                    status: 422
+                    detail: "Han pasado más de 48 horas desde la finalización del viaje"
+                    instance: "/api/v1/ratings"
+                invalid_target:
+                  summary: No puedes calificarte a ti mismo
+                  value:
+                    type: INVALID_RATING_TARGET
+                    title: Objetivo de calificación inválido
+                    status: 422
+                    detail: "No puedes calificarte a ti mismo"
+                    instance: "/api/v1/ratings"
+                trip_not_completed:
+                  summary: Viaje no completado
+                  value:
+                    type: TRIP_NOT_COMPLETED
+                    title: Viaje no completado
+                    status: 422
+                    detail: "Solo puedes calificar viajes que hayan sido completados"
+                    instance: "/api/v1/ratings"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/me:
+    get:
+      operationId: getMyRatings
+      tags: [Ratings]
+      summary: Obtener calificaciones recibidas por el usuario autenticado
+      description: |
+        Retorna las calificaciones recibidas por el usuario autenticado.
+        Permite filtrar por rol (como CLIENT o como DRIVER) y rango de puntaje.
+        Paginación basada en cursor.
+      parameters:
+        - name: role
+          in: query
+          description: "Filtrar por rol del usuario calificado (CLIENT o DRIVER)"
+          schema:
+            type: string
+            enum: [CLIENT, DRIVER]
+        - name: min_score
+          in: query
+          description: "Puntaje mínimo (1–5)"
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5
+        - name: max_score
+          in: query
+          description: "Puntaje máximo (1–5)"
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de calificaciones recibidas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RatingListResponse"
+              example:
+                data:
+                  - rating_id: "r10e8400-e29b-41d4-a716-446655440020"
+                    booking_id: "b50e8400-e29b-41d4-a716-446655440010"
+                    from_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    to_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                    role: "CLIENT_TO_DRIVER"
+                    score: 5
+                    comment: "Excelente servicio"
+                    tags:
+                      - PUNCTUAL
+                    from_user:
+                      id: "550e8400-e29b-41d4-a716-446655440000"
+                      first_name: "María"
+                      avatar_url: "https://cdn.ruky.ec/avatars/550e8400.jpg"
+                    created_at: "2026-05-06T15:30:00Z"
+                cursor: "eyJjcmVhdGVkX2F0IjoiMjAyNi0wNS0wNlQxNTozMDowMFoifQ=="
+                has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/users/{id}:
+    get:
+      operationId: getUserRatings
+      tags: [Ratings]
+      summary: Obtener calificaciones de un usuario (público)
+      description: |
+        Retorna las calificaciones públicas de un usuario, incluyendo promedio y total.
+        La información del comentario solo es visible si el autor lo permite (por defecto: visible).
+        No requiere autenticación.
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "UUID del usuario"
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Calificaciones del usuario con estadísticas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserRatingsResponse"
+              example:
+                average_score: 4.7
+                total_ratings: 128
+                ratings:
+                  - rating_id: "r10e8400-e29b-41d4-a716-446655440020"
+                    from_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    role: "CLIENT_TO_DRIVER"
+                    score: 5
+                    comment: "Excelente servicio"
+                    tags:
+                      - PUNCTUAL
+                      - SAFE_DRIVING
+                    from_user:
+                      id: "550e8400-e29b-41d4-a716-446655440000"
+                      first_name: "María"
+                      avatar_url: "https://cdn.ruky.ec/avatars/550e8400.jpg"
+                    created_at: "2026-05-06T15:30:00Z"
+                cursor: "eyJjcmVhdGVkX2F0IjoiMjAyNi0wNS0wNlQxNTozMDowMFoifQ=="
+                has_more: true
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/bookings/{booking_id}:
+    get:
+      operationId: getBookingRatings
+      tags: [Ratings]
+      summary: Obtener calificaciones de un booking específico
+      description: |
+        Retorna las calificaciones asociadas a un booking.
+        Solo accesible por los participantes del viaje o un ADMIN.
+      parameters:
+        - name: booking_id
+          in: path
+          required: true
+          description: "UUID del booking"
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Calificaciones del booking
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingRatingsResponse"
+              example:
+                ratings:
+                  - from_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    to_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                    role: "CLIENT_TO_DRIVER"
+                    score: 5
+                    comment: "Excelente servicio"
+                    tags:
+                      - PUNCTUAL
+                    created_at: "2026-05-06T15:30:00Z"
+                  - from_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                    to_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    role: "DRIVER_TO_CLIENT"
+                    score: 4
+                    comment: "Buen pasajero"
+                    tags:
+                      - RESPECTFUL
+                    created_at: "2026-05-06T15:35:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Booking no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Booking no encontrado
+                status: 404
+                detail: "No existe un booking con el ID proporcionado"
+                instance: "/api/v1/ratings/bookings/{booking_id}"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Reports ────────────────────────────────────────────────
+  /api/v1/ratings/reports:
+    post:
+      operationId: submitReport
+      tags: [Reports]
+      summary: Reportar a un usuario
+      description: |
+        Permite a un CLIENT o DRIVER reportar a otro usuario por comportamiento inadecuado.
+        El booking_id es opcional; si se proporciona, valida que ambos participaron en el viaje.
+        Errores de negocio: USER_NOT_FOUND, ALREADY_REPORTED, SELF_REPORT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitReportRequest"
+            example:
+              reported_user_id: "660e8400-e29b-41d4-a716-446655440001"
+              booking_id: "b50e8400-e29b-41d4-a716-446655440010"
+              category: "DANGEROUS_DRIVING"
+              description: "El conductor excedió el límite de velocidad repetidamente durante el viaje"
+      responses:
+        "201":
+          description: Reporte creado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportCreatedResponse"
+              example:
+                report_id: "rp0e8400-e29b-41d4-a716-446655440030"
+                status: "OPEN"
+                created_at: "2026-05-06T16:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Usuario reportado no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con el ID proporcionado"
+                instance: "/api/v1/ratings/reports"
+        "409":
+          description: Ya existe un reporte para este booking
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ALREADY_REPORTED
+                title: Reporte duplicado
+                status: 409
+                detail: "Ya has reportado a este usuario para este viaje"
+                instance: "/api/v1/ratings/reports"
+        "422":
+          description: No puedes reportarte a ti mismo
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: SELF_REPORT
+                title: Auto-reporte no permitido
+                status: 422
+                detail: "No puedes reportarte a ti mismo"
+                instance: "/api/v1/ratings/reports"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/reports/me:
+    get:
+      operationId: getMyReports
+      tags: [Reports]
+      summary: Listar mis reportes enviados
+      description: |
+        Retorna los reportes enviados por el usuario autenticado.
+        Permite filtrar por estado. Paginación basada en cursor.
+      parameters:
+        - name: status
+          in: query
+          description: "Filtrar por estado del reporte"
+          schema:
+            type: string
+            enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de reportes enviados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportListResponse"
+              example:
+                data:
+                  - report_id: "rp0e8400-e29b-41d4-a716-446655440030"
+                    reported_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                    booking_id: "b50e8400-e29b-41d4-a716-446655440010"
+                    category: "DANGEROUS_DRIVING"
+                    description: "El conductor excedió el límite de velocidad"
+                    status: "OPEN"
+                    created_at: "2026-05-06T16:00:00Z"
+                cursor: "eyJjcmVhdGVkX2F0IjoiMjAyNi0wNS0wNlQxNjowMDowMFoifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/admin/reports:
+    get:
+      operationId: listAllReports
+      tags: [Reports]
+      summary: Listar todos los reportes (admin)
+      description: |
+        Retorna todos los reportes del sistema.
+        Solo accesible por ADMIN, SUPER_ADMIN y SUPPORT.
+        Permite filtrar por estado, categoría y rango de fechas.
+        Paginación basada en cursor.
+      parameters:
+        - name: status
+          in: query
+          description: "Filtrar por estado del reporte"
+          schema:
+            type: string
+            enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
+        - name: category
+          in: query
+          description: "Filtrar por categoría del reporte"
+          schema:
+            type: string
+            enum: [HARASSMENT, DANGEROUS_DRIVING, FRAUD, INAPPROPRIATE_BEHAVIOR, VEHICLE_CONDITION, OTHER]
+        - name: from_date
+          in: query
+          description: "Fecha inicio del rango (ISO 8601)"
+          schema:
+            type: string
+            format: date-time
+        - name: to_date
+          in: query
+          description: "Fecha fin del rango (ISO 8601)"
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de todos los reportes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminReportListResponse"
+              example:
+                data:
+                  - report_id: "rp0e8400-e29b-41d4-a716-446655440030"
+                    from_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    reported_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                    booking_id: "b50e8400-e29b-41d4-a716-446655440010"
+                    category: "DANGEROUS_DRIVING"
+                    description: "El conductor excedió el límite de velocidad"
+                    status: "OPEN"
+                    resolution_notes: null
+                    action_taken: null
+                    created_at: "2026-05-06T16:00:00Z"
+                    updated_at: "2026-05-06T16:00:00Z"
+                cursor: "eyJjcmVhdGVkX2F0IjoiMjAyNi0wNS0wNlQxNjowMDowMFoifQ=="
+                has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/admin/reports/{id}:
+    patch:
+      operationId: updateReportStatus
+      tags: [Reports]
+      summary: Actualizar estado de un reporte (admin)
+      description: |
+        Permite a un ADMIN o SUPER_ADMIN actualizar el estado de un reporte,
+        agregar notas de resolución y registrar la acción tomada.
+        Errores de negocio: REPORT_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "UUID del reporte"
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateReportRequest"
+            example:
+              status: "RESOLVED"
+              resolution_notes: "Se verificó el incidente con el GPS. Se aplicó suspensión temporal"
+              action_taken: "SUSPENSION"
+      responses:
+        "200":
+          description: Reporte actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+              example:
+                report_id: "rp0e8400-e29b-41d4-a716-446655440030"
+                from_user_id: "550e8400-e29b-41d4-a716-446655440000"
+                reported_user_id: "660e8400-e29b-41d4-a716-446655440001"
+                booking_id: "b50e8400-e29b-41d4-a716-446655440010"
+                category: "DANGEROUS_DRIVING"
+                description: "El conductor excedió el límite de velocidad"
+                status: "RESOLVED"
+                resolution_notes: "Se verificó el incidente con el GPS. Se aplicó suspensión temporal"
+                action_taken: "SUSPENSION"
+                created_at: "2026-05-06T16:00:00Z"
+                updated_at: "2026-05-06T17:30:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Reporte no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REPORT_NOT_FOUND
+                title: Reporte no encontrado
+                status: 404
+                detail: "No existe un reporte con el ID proporcionado"
+                instance: "/api/v1/ratings/admin/reports/{id}"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Blocks ─────────────────────────────────────────────────
+  /api/v1/ratings/blocks:
+    post:
+      operationId: blockUser
+      tags: [Blocks]
+      summary: Bloquear a un usuario
+      description: |
+        Permite a un CLIENT o DRIVER bloquear a otro usuario.
+        Los usuarios bloqueados no serán emparejados en futuros viajes.
+        Errores de negocio: USER_NOT_FOUND, ALREADY_BLOCKED, SELF_BLOCK.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BlockUserRequest"
+            example:
+              blocked_user_id: "660e8400-e29b-41d4-a716-446655440001"
+              reason: "Comportamiento irrespetuoso durante el viaje"
+      responses:
+        "201":
+          description: Usuario bloqueado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserBlock"
+              example:
+                block_id: "bl0e8400-e29b-41d4-a716-446655440040"
+                blocker_id: "550e8400-e29b-41d4-a716-446655440000"
+                blocked_id: "660e8400-e29b-41d4-a716-446655440001"
+                created_at: "2026-05-06T16:30:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con el ID proporcionado"
+                instance: "/api/v1/ratings/blocks"
+        "409":
+          description: Ya existe un bloqueo
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ALREADY_BLOCKED
+                title: Usuario ya bloqueado
+                status: 409
+                detail: "Ya has bloqueado a este usuario"
+                instance: "/api/v1/ratings/blocks"
+        "422":
+          description: No puedes bloquearte a ti mismo
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: SELF_BLOCK
+                title: Auto-bloqueo no permitido
+                status: 422
+                detail: "No puedes bloquearte a ti mismo"
+                instance: "/api/v1/ratings/blocks"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/blocks/me:
+    get:
+      operationId: getMyBlocks
+      tags: [Blocks]
+      summary: Listar mis usuarios bloqueados
+      description: |
+        Retorna la lista de usuarios bloqueados por el usuario autenticado.
+        Paginación basada en cursor.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Lista paginada de usuarios bloqueados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlockListResponse"
+              example:
+                data:
+                  - block_id: "bl0e8400-e29b-41d4-a716-446655440040"
+                    blocker_id: "550e8400-e29b-41d4-a716-446655440000"
+                    blocked_id: "660e8400-e29b-41d4-a716-446655440001"
+                    reason: "Comportamiento irrespetuoso"
+                    created_at: "2026-05-06T16:30:00Z"
+                cursor: "eyJjcmVhdGVkX2F0IjoiMjAyNi0wNS0wNlQxNjozMDowMFoifQ=="
+                has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/blocks/{id}:
+    delete:
+      operationId: unblockUser
+      tags: [Blocks]
+      summary: Desbloquear a un usuario
+      description: |
+        Elimina un bloqueo existente. Solo el usuario que creó el bloqueo puede eliminarlo.
+        Errores de negocio: BLOCK_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "UUID del bloqueo"
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Bloqueo eliminado
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Bloqueo no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BLOCK_NOT_FOUND
+                title: Bloqueo no encontrado
+                status: 404
+                detail: "No existe un bloqueo con el ID proporcionado"
+                instance: "/api/v1/ratings/blocks/{id}"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/ratings/blocks/check:
+    get:
+      operationId: checkBlock
+      tags: [Blocks]
+      x-internal: true
+      summary: Verificar bloqueo entre dos usuarios (interno)
+      description: |
+        Verifica si existe un bloqueo entre dos usuarios y en qué dirección.
+        Endpoint interno consumido por matching-service para evitar asignar
+        usuarios bloqueados entre sí.
+      parameters:
+        - name: user_a
+          in: query
+          required: true
+          description: "UUID del primer usuario"
+          schema:
+            type: string
+            format: uuid
+        - name: user_b
+          in: query
+          required: true
+          description: "UUID del segundo usuario"
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resultado de la verificación de bloqueo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlockCheckResponse"
+              example:
+                blocked: true
+                direction: "A_BLOCKS_B"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Support tickets (usuario) ──────────────────────────────
+  /api/v1/support/tickets:
+    post:
+      operationId: createSupportTicket
+      tags: [Support]
+      summary: Crear ticket de soporte
+      description: |
+        Cualquier usuario autenticado. `body` (opcional) se guarda como primer mensaje.
+        El nombre del usuario se toma de auth-service (`GET /api/v1/auth/me`) con el JWT del llamante.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateSupportTicketRequest" }
+            example:
+              subject: "El conductor no llegó"
+              body: "Esperé 20 minutos en la parada"
+      responses:
+        "201":
+          description: Ticket creado (incluye `messages`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicket" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    get:
+      operationId: listMySupportTickets
+      tags: [Support]
+      summary: Listar mis tickets (más recientes primero)
+      parameters:
+        - { $ref: "#/components/parameters/Page" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/TicketStatusFilter" }
+      responses:
+        "200":
+          description: Página de tickets
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicketPage" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/support/tickets/{id}:
+    get:
+      operationId: getMySupportTicket
+      tags: [Support]
+      summary: Detalle de mi ticket (incluye mensajes)
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      responses:
+        "200":
+          description: Ticket
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicket" }
+        "404": { description: "No existe o no pertenece al usuario" }
+
+  /api/v1/support/tickets/{id}/messages:
+    get:
+      operationId: listMySupportTicketMessages
+      tags: [Support]
+      summary: Mensajes de mi ticket (orden cronológico)
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      responses:
+        "200":
+          description: Mensajes
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SupportTicketMessage" }
+        "404": { description: "No existe o no pertenece al usuario" }
+    post:
+      operationId: addMySupportTicketMessage
+      tags: [Support]
+      summary: Responder en mi ticket
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddSupportMessageRequest" }
+      responses:
+        "201":
+          description: Mensaje creado (senderRole USER)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicketMessage" }
+        "404": { description: "No existe o no pertenece al usuario" }
+        "409": { description: "Ticket cerrado" }
+
+  # ─── Support tickets (staff) ────────────────────────────────
+  /api/v1/admin/support/tickets:
+    get:
+      operationId: adminListSupportTickets
+      tags: [AdminSupport]
+      summary: Listar tickets con filtros y paginación
+      description: "Roles: ADMIN, SUPER_ADMIN, SUPPORT."
+      parameters:
+        - { $ref: "#/components/parameters/Page" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/TicketStatusFilter" }
+        - name: priority
+          in: query
+          description: "LOW | MEDIUM | HIGH | URGENT (lista separada por comas)"
+          schema: { type: string }
+        - name: assignedTo
+          in: query
+          description: "UUID del agente, `me` o `unassigned`"
+          schema: { type: string }
+        - name: userId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: search
+          in: query
+          description: "Busca en asunto y nombre de usuario (insensible a mayúsculas); si es un UUID también por id/userId/bookingId"
+          schema: { type: string, maxLength: 100 }
+        - name: sortField
+          in: query
+          description: "createdAt (default) | updatedAt | lastMessageAt | status | priority | subject | userName; otros valores → createdAt"
+          schema: { type: string }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        "200":
+          description: Página de tickets
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicketPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/admin/support/tickets/{id}:
+    get:
+      operationId: adminGetSupportTicket
+      tags: [AdminSupport]
+      summary: Detalle de ticket (incluye mensajes)
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      responses:
+        "200":
+          description: Ticket
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicket" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "Ticket no encontrado" }
+    patch:
+      operationId: adminUpdateSupportTicket
+      tags: [AdminSupport]
+      summary: Cambiar estado, prioridad y/o agente asignado
+      description: |
+        Al pasar a CLOSED se fija `closedAt`; al reabrir se limpia. `assignedTo: null` desasigna.
+        Requiere al menos un campo.
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateSupportTicketRequest" }
+            example: { status: IN_REVIEW, priority: HIGH }
+      responses:
+        "200":
+          description: Ticket actualizado (sin `messages`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicket" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "Ticket no encontrado" }
+
+  /api/v1/admin/support/tickets/{id}/messages:
+    get:
+      operationId: adminListSupportTicketMessages
+      tags: [AdminSupport]
+      summary: Mensajes del ticket (orden cronológico)
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      responses:
+        "200":
+          description: Mensajes
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SupportTicketMessage" }
+        "404": { description: "Ticket no encontrado" }
+    post:
+      operationId: adminAddSupportTicketMessage
+      tags: [AdminSupport]
+      summary: Responder como staff
+      description: |
+        Crea un mensaje con `senderRole: ADMIN`. Si el ticket está OPEN pasa a IN_REVIEW y,
+        si no tiene agente, se asigna al que responde.
+      parameters: [{ $ref: "#/components/parameters/TicketId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddSupportMessageRequest" }
+      responses:
+        "201":
+          description: Mensaje creado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportTicketMessage" }
+        "404": { description: "Ticket no encontrado" }
+        "409": { description: "Ticket cerrado" }
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+  /admin/reports/count:
+    get:
+      tags: [Reports]
+      summary: Número de reportes por estado (KPI dashboard)
+      description: |
+        Solo lectura. Roles ADMIN, SUPER_ADMIN, SUPPORT o SERVICE (token de servicio de admin-bff).
+        Sin status → OPEN + REVIEWING. Ruta interna (Kong no la enruta).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, example: "OPEN,REVIEWING" } }
+      responses:
+        "200":
+          description: Conteo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { count: { type: integer } }
+        "401": { description: Token ausente o inválido }
+        "403": { description: Rol no permitido }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Parameters ─────────────────────────────────────────────
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    TicketId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TicketStatusFilter:
+      name: status
+      in: query
+      description: "OPEN | IN_REVIEW | CLOSED (lista separada por comas)"
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      description: "Cursor opaco para paginación (obtenido de la respuesta anterior)"
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      description: "Número máximo de resultados por página"
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
+  # ─── Request Schemas ────────────────────────────────────────
+  schemas:
+    SubmitRatingRequest:
+      type: object
+      required: [bookingId, score]
+      properties:
+        bookingId:
+          type: string
+          format: uuid
+          description: "UUID del booking (debe estar COMPLETED)"
+        toUserId:
+          type: string
+          format: uuid
+          description: "Opcional; si se envía debe coincidir con la contraparte del booking"
+        roleRated:
+          type: string
+          enum: [DRIVER, CLIENT]
+          description: "Opcional; se deriva del booking"
+        score:
+          type: integer
+          minimum: 1
+          maximum: 5
+        comment:
+          type: string
+          maxLength: 1000
+        tipAmount:
+          type: number
+          minimum: 0
+          description: "Propina en USD (máx. 4 decimales)"
+
+    SubmitReportRequest:
+      type: object
+      required: [reported_user_id, category, description]
+      properties:
+        reported_user_id:
+          type: string
+          format: uuid
+          description: "UUID del usuario reportado"
+        booking_id:
+          type: string
+          format: uuid
+          description: "UUID del booking relacionado (opcional)"
+        category:
+          type: string
+          enum: [HARASSMENT, DANGEROUS_DRIVING, FRAUD, INAPPROPRIATE_BEHAVIOR, VEHICLE_CONDITION, OTHER]
+          description: "Categoría del reporte"
+        description:
+          type: string
+          maxLength: 1000
+          description: "Descripción detallada del incidente"
+
+    UpdateReportRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [UNDER_REVIEW, RESOLVED, DISMISSED]
+          description: "Nuevo estado del reporte"
+        resolution_notes:
+          type: string
+          maxLength: 2000
+          description: "Notas de resolución del agente"
+        action_taken:
+          type: string
+          enum: [WARNING, SUSPENSION, BAN, NONE]
+          description: "Acción tomada contra el usuario reportado"
+
+    BlockUserRequest:
+      type: object
+      required: [blocked_user_id]
+      properties:
+        blocked_user_id:
+          type: string
+          format: uuid
+          description: "UUID del usuario a bloquear"
+        reason:
+          type: string
+          maxLength: 100
+          description: "Motivo del bloqueo (opcional)"
+
+    # ─── Response Schemas ───────────────────────────────────────
+    Rating:
+      type: object
+      description: "Calificación bidireccional entre cliente y conductor"
+      required: [id, bookingId, fromUserId, toUserId, roleRated, score, tipAmount, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        bookingId: { type: string, format: uuid }
+        fromUserId: { type: string, format: uuid }
+        toUserId: { type: string, format: uuid }
+        roleRated:
+          type: string
+          enum: [DRIVER, CLIENT]
+          description: "Rol del calificado"
+        score: { type: integer, minimum: 1, maximum: 5 }
+        comment: { type: string, nullable: true }
+        tipAmount: { type: number, description: "Propina en USD (número, no string)" }
+        createdAt: { type: string, format: date-time }
+
+    RatingWithUser:
+      type: object
+      description: "Calificación con resumen del usuario que calificó"
+      allOf:
+        - $ref: "#/components/schemas/Rating"
+        - type: object
+          properties:
+            from_user:
+              $ref: "#/components/schemas/RatingUserSummary"
+
+    RatingUserSummary:
+      type: object
+      description: "Resumen mínimo del usuario para mostrar junto a una calificación"
+      properties:
+        id:
+          type: string
+          format: uuid
+        first_name:
+          type: string
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+
+    RatingListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/RatingWithUser"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados"
+
+    RatingStats:
+      type: object
+      description: "Estadísticas de calificaciones de un usuario"
+      required: [average_score, total_ratings]
+      properties:
+        average_score:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          description: "Promedio de calificaciones (0 si no tiene calificaciones)"
+        total_ratings:
+          type: integer
+          minimum: 0
+          description: "Número total de calificaciones recibidas"
+
+    UserRatingsResponse:
+      type: object
+      description: "Calificaciones públicas de un usuario con estadísticas"
+      required: [average_score, total_ratings, ratings, has_more]
+      properties:
+        average_score:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          description: "Promedio de calificaciones"
+        total_ratings:
+          type: integer
+          minimum: 0
+          description: "Número total de calificaciones recibidas"
+        ratings:
+          type: array
+          items:
+            $ref: "#/components/schemas/RatingWithUser"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados"
+
+    BookingRatingItem:
+      type: object
+      description: "Calificación individual de un booking"
+      required: [from_user_id, to_user_id, role, score, created_at]
+      properties:
+        from_user_id:
+          type: string
+          format: uuid
+        to_user_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [CLIENT_TO_DRIVER, DRIVER_TO_CLIENT]
+        score:
+          type: integer
+          minimum: 1
+          maximum: 5
+        comment:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          items:
+            type: string
+            enum: [PUNCTUAL, CLEAN_VEHICLE, SAFE_DRIVING, FRIENDLY, GOOD_PASSENGER, RESPECTFUL]
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    BookingRatingsResponse:
+      type: object
+      required: [ratings]
+      properties:
+        ratings:
+          type: array
+          items:
+            $ref: "#/components/schemas/BookingRatingItem"
+
+    Report:
+      type: object
+      description: "Reporte de incidente o comportamiento inadecuado"
+      required: [report_id, from_user_id, reported_user_id, category, description, status, created_at, updated_at]
+      properties:
+        report_id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        from_user_id:
+          type: string
+          format: uuid
+          description: "UUID del reportante"
+        reported_user_id:
+          type: string
+          format: uuid
+          description: "UUID del reportado"
+        booking_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "UUID del booking relacionado (opcional)"
+        category:
+          type: string
+          enum: [HARASSMENT, DANGEROUS_DRIVING, FRAUD, INAPPROPRIATE_BEHAVIOR, VEHICLE_CONDITION, OTHER]
+          description: "Categoría del reporte"
+        description:
+          type: string
+          maxLength: 1000
+          description: "Descripción del incidente"
+        status:
+          type: string
+          enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
+          description: "Estado del reporte"
+        resolution_notes:
+          type: string
+          nullable: true
+          description: "Notas de resolución (cuando se cierra)"
+        action_taken:
+          type: string
+          enum: [WARNING, SUSPENSION, BAN, NONE]
+          nullable: true
+          description: "Acción tomada contra el reportado"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha del reporte"
+        updated_at:
+          type: string
+          format: date-time
+          description: "Última modificación"
+
+    ReportCreatedResponse:
+      type: object
+      required: [report_id, status, created_at]
+      properties:
+        report_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [OPEN]
+          description: "Estado inicial del reporte"
+        created_at:
+          type: string
+          format: date-time
+
+    ReportSummary:
+      type: object
+      description: "Resumen de reporte para listados del usuario"
+      required: [report_id, reported_user_id, category, description, status, created_at]
+      properties:
+        report_id:
+          type: string
+          format: uuid
+        reported_user_id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+          nullable: true
+        category:
+          type: string
+          enum: [HARASSMENT, DANGEROUS_DRIVING, FRAUD, INAPPROPRIATE_BEHAVIOR, VEHICLE_CONDITION, OTHER]
+        description:
+          type: string
+        status:
+          type: string
+          enum: [OPEN, UNDER_REVIEW, RESOLVED, DISMISSED]
+        created_at:
+          type: string
+          format: date-time
+
+    ReportListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReportSummary"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados"
+
+    AdminReportListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Report"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados"
+
+    UserBlock:
+      type: object
+      description: "Bloqueo entre usuarios — impide asignación mutua en futuros viajes"
+      required: [block_id, blocker_id, blocked_id, created_at]
+      properties:
+        block_id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        blocker_id:
+          type: string
+          format: uuid
+          description: "UUID de quien bloquea"
+        blocked_id:
+          type: string
+          format: uuid
+          description: "UUID del bloqueado"
+        reason:
+          type: string
+          maxLength: 100
+          nullable: true
+          description: "Motivo del bloqueo"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha del bloqueo"
+
+    BlockListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserBlock"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados"
+
+    BlockCheckResponse:
+      type: object
+      description: "Resultado de verificación de bloqueo entre dos usuarios"
+      required: [blocked, direction]
+      properties:
+        blocked:
+          type: boolean
+          description: "true si existe al menos un bloqueo entre los usuarios"
+        direction:
+          type: string
+          enum: [A_BLOCKS_B, B_BLOCKS_A, MUTUAL, NONE]
+          description: "Dirección del bloqueo"
+
+    # ─── Error Schema (RFC 7807) ────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: ALREADY_RATED, BOOKING_NOT_FOUND)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+    CreateSupportTicketRequest:
+      type: object
+      required: [subject]
+      properties:
+        subject: { type: string, minLength: 1, maxLength: 200 }
+        body: { type: string, maxLength: 5000, description: "Primer mensaje (opcional)" }
+        category:
+          type: string
+          enum: [BOOKING, PAYMENT, DRIVER, ACCOUNT, APP, SAFETY, OTHER]
+        bookingId: { type: string, format: uuid }
+
+    AddSupportMessageRequest:
+      type: object
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 5000 }
+
+    UpdateSupportTicketRequest:
+      type: object
+      properties:
+        status: { type: string, enum: [OPEN, IN_REVIEW, CLOSED] }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH, URGENT] }
+        assignedTo: { type: string, format: uuid, nullable: true }
+
+    SupportTicketMessage:
+      type: object
+      required: [id, ticketId, senderId, senderName, senderRole, content, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        ticketId: { type: string, format: uuid }
+        senderId: { type: string, format: uuid }
+        senderName: { type: string, description: "Snapshot del nombre al escribir" }
+        senderRole: { type: string, enum: [USER, ADMIN], description: "ADMIN = cualquier staff" }
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    SupportTicket:
+      type: object
+      required: [id, userId, userName, userRole, subject, status, priority, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        userName: { type: string, description: "Snapshot del nombre (fallback `Usuario xxxxxxxx`)" }
+        userRole: { type: string, description: "Rol del creador (CLIENT, DRIVER...)" }
+        subject: { type: string }
+        category: { type: string, nullable: true }
+        bookingId: { type: string, format: uuid, nullable: true }
+        status: { type: string, enum: [OPEN, IN_REVIEW, CLOSED] }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH, URGENT] }
+        assignedTo: { type: string, format: uuid, nullable: true }
+        messageCount: { type: integer }
+        lastMessageAt: { type: string, format: date-time, nullable: true }
+        closedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        messages:
+          type: array
+          description: "Solo en detalle y creación"
+          items: { $ref: "#/components/schemas/SupportTicketMessage" }
+
+    SupportTicketPage:
+      type: object
+      required: [data, total, page, limit, totalPages]
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/SupportTicket" }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        totalPages: { type: integer }
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/ratings/..."
+            errors:
+              - field: score
+                message: "Debe ser un número entre 1 y 5"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/ratings/me"
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/ratings/admin/reports"
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/ratings/..."

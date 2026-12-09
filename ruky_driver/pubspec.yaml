@@ -1,0 +1,83 @@
+name: ruky_driver
+description: Ruky Driver - App conductor
+publish_to: 'none'
+version: 1.2.1+4
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # State management
+  flutter_riverpod: ^2.5.1
+  riverpod_annotation: ^2.3.5
+
+  # Navigation
+  go_router: ^14.2.0
+
+  # Networking
+  dio: ^5.4.3+1
+  web_socket_channel: ^3.0.0
+
+  # Storage
+  flutter_secure_storage: ^9.0.0
+  hive_flutter: ^1.1.0
+
+  # Firebase
+  firebase_core: ^2.30.0
+  firebase_messaging: ^14.8.0
+
+  # Maps & Location
+  # OpenStreetMap/CARTO raster tiles: no API token required.
+  flutter_map: ^8.3.2
+  latlong2: ^0.10.1
+  geolocator: ^12.0.0
+
+  # Background GPS
+  flutter_background_service: ^5.0.5
+  flutter_background_service_android: ^6.2.2
+
+  # UI
+  cached_network_image: ^3.3.1
+  fl_chart: ^0.68.0
+  shimmer: ^3.0.0
+
+  # Media
+  image_picker: ^1.0.7
+  just_audio: ^0.9.37
+  vibration: ^2.0.0
+
+  # Utilities
+  intl: ^0.20.0
+  url_launcher: ^6.2.5
+  connectivity_plus: ^6.0.0
+  wakelock_plus: ^1.2.1
+  permission_handler: ^11.3.0
+  path_provider: ^2.1.2
+  camera: ^0.12.0+2
+  google_mlkit_face_detection: ^0.14.0
+  video_player: ^2.11.1
+  package_info_plus: ^9.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+  mocktail: ^1.0.3
+  build_runner: ^2.4.8
+  riverpod_generator: ^2.4.0
+
+flutter:
+  uses-material-design: true
+  generate: true
+
+  assets:
+    - assets/images/
+    - assets/sounds/

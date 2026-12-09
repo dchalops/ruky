@@ -1,0 +1,633 @@
+name: ruky
+
+x-nestjs-env: &nestjs-env
+  NODE_ENV: development
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_URL: redis://redis:6379
+  RABBITMQ_URL: amqp://ruky:ruky@rabbitmq:5672
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-jwt-secret-change-in-prod-ruky-2024-minimum-32-chars}
+
+x-go-env: &go-env
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_ADDR: redis:6379
+  RABBITMQ_URL: amqp://ruky:ruky@rabbitmq:5672
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-jwt-secret-change-in-prod-ruky-2024-minimum-32-chars}
+
+services:
+  # ─── INFRASTRUCTURE ───
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: ruky-postgres
+    environment:
+      POSTGRES_USER: ruky
+      POSTGRES_PASSWORD: ruky_dev_2024
+      POSTGRES_DB: ruky_main
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-postgres.sh:/docker-entrypoint-initdb.d/init-postgres.sh
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ruky"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: ruky-timescaledb
+    environment:
+      POSTGRES_USER: ruky
+      POSTGRES_PASSWORD: ruky_dev_2024
+      POSTGRES_DB: location_db
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    ports:
+      - "5438:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ruky"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: ruky-redis
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: ruky-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ruky
+      RABBITMQ_DEFAULT_PASS: ruky
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - app-network
+
+  kong:
+    image: kong:3.6
+    container_name: ruky-kong
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_LOG_LEVEL: info
+      KONG_PLUGINS: bundled
+      # Los contenedores cambian de IP al redesplegarse: caché DNS corta para
+      # que Kong no siga enviando tráfico al contenedor anterior (502).
+      KONG_DNS_VALID_TTL: 5
+      KONG_DNS_STALE_TTL: 0
+      KONG_DNS_ERROR_TTL: 1
+    volumes:
+      - ./kong/kong.yml:/kong/kong.yml:ro
+    ports:
+      - "8000:8000"
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      catalog-service:
+        condition: service_healthy
+      # Go services run on distroless images (no shell/wget) and have no healthcheck:
+      # waiting for "service_healthy" would block Kong forever.
+      booking-service:
+        condition: service_started
+    networks:
+      - app-network
+
+  # ─── NESTJS SERVICES ───
+  # Note: NestJS Dockerfiles do not have a "development" target.
+  # They build the full production image (builder -> runner stages).
+  # For local dev with hot-reload, run services outside Docker with `npm run start:dev`.
+
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    image: ruky/auth-service:latest
+    container_name: ruky-auth-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3001
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/auth_db
+      JWT_SECRET: ${JWT_ACCESS_SECRET:-dev-jwt-secret-change-in-prod-ruky-2024-minimum-32-chars}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-jwt-refresh-secret-ruky-2024-minimum-32-chars}
+      JWT_EXPIRATION: 15m
+      JWT_REFRESH_EXPIRATION: 7d
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-AC00000000000000000000000000000000}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-00000000000000000000000000000000}
+      TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-+15005550006}
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  user-service:
+    build:
+      context: ./user-service
+      dockerfile: Dockerfile
+    image: ruky/user-service:latest
+    container_name: ruky-user-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3002
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/user_db
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      AUTH_SERVICE_URL: http://auth-service:3001
+      NOTIFICATION_SERVICE_URL: http://notification-service:3011
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-api-key-ruky}
+      # Empty = relative file URLs (/api/v1/users/...), served through Kong / admin-web nginx
+      PUBLIC_FILES_BASE_URL: ${PUBLIC_FILES_BASE_URL:-}
+      UPLOAD_DIR: /app/uploads
+    volumes:
+      - user_uploads:/app/uploads
+    ports:
+      - "3002:3002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3002/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  catalog-service:
+    build:
+      context: ./catalog-service
+      dockerfile: Dockerfile
+    image: ruky/catalog-service:latest
+    container_name: ruky-catalog-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3003
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/catalog_db
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_USER: ruky
+      PG_PASSWORD: ruky_dev_2024
+      PG_DATABASE: catalog_db
+    volumes:
+      # Fotos de vehículos (/uploads/vehicles/*), servidas públicamente vía Kong.
+      - catalog_uploads:/app/uploads
+    ports:
+      - "3003:3003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3003/api/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  notification-service:
+    build:
+      context: ./notification-service
+      dockerfile: Dockerfile
+    image: ruky/notification-service:latest
+    container_name: ruky-notification-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3011
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/notification_db
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-AC00000000000000000000000000000000}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-00000000000000000000000000000000}
+      TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-+15005550006}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-SG.dummy-sendgrid-api-key-for-dev}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-ruky-dev-project}
+      # Push (FCM, free): path of the service-account JSON inside the container.
+      # Empty = push disabled (in-app notifications still work).
+      FIREBASE_SERVICE_ACCOUNT_PATH: ${FIREBASE_SERVICE_ACCOUNT_PATH:-}
+      ADMIN_PHONE_NUMBER: ${ADMIN_PHONE_NUMBER:-+593999999999}
+      OPS_ALERT_EMAIL: ${OPS_ALERT_EMAIL:-}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-api-key-ruky}
+      # Trip chat: participants checked against dispatch / booking
+      DISPATCH_SERVICE_URL: http://dispatch-service:3008
+      BOOKING_SERVICE_URL: http://booking-service:3004
+    ports:
+      - "3011:3011"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3011/api/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/payment-service:latest
+    container_name: ruky-payment-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3009
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/payment_db
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-sk_test_dummy}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_dummy}
+      # Bank-transfer receipts (volume) and the bank account parameter (catalog)
+      UPLOAD_DIR: /app/uploads
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      # Promotions: free subscription days (user-service internal API)
+      USER_SERVICE_URL: http://user-service:3002
+      # Referrals: "no completed trips yet" check (passenger's own token)
+      BOOKING_SERVICE_URL: http://booking-service:3004
+      DISPATCH_SERVICE_URL: http://dispatch-service:3008
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-api-key-ruky}
+    volumes:
+      - payment_uploads:/app/uploads
+    ports:
+      - "3009:3009"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3009/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  rating-service:
+    build:
+      context: ./rating-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/rating-service:latest
+    container_name: ruky-rating-service
+    environment:
+      <<: *nestjs-env
+      PORT: 3010
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/rating_db
+      USER_SERVICE_URL: http://auth-service:3001
+      BOOKING_SERVICE_URL: http://booking-service:3004
+      # Private rides are rated like bookings (dispatch GET /request/:id)
+      DISPATCH_SERVICE_URL: http://dispatch-service:3008
+      NOTIFICATION_SERVICE_URL: http://notification-service:3011
+    ports:
+      - "3010:3010"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3010/api/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  admin-bff:
+    build:
+      context: ./admin-bff
+      dockerfile: deployments/Dockerfile
+    image: ruky/admin-bff:latest
+    container_name: ruky-admin-bff
+    environment:
+      <<: *nestjs-env
+      PORT: 3012
+      AUTH_SERVICE_URL: http://auth-service:3001
+      USER_SERVICE_URL: http://user-service:3002
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      BOOKING_SERVICE_URL: http://booking-service:3004
+      MATCHING_SERVICE_URL: http://matching-service:3005
+      PRICING_SERVICE_URL: http://pricing-service:3006
+      LOCATION_SERVICE_URL: http://location-service:3007
+      PAYMENT_SERVICE_URL: http://payment-service:3009
+      RATING_SERVICE_URL: http://rating-service:3010
+      NOTIFICATION_SERVICE_URL: http://notification-service:3011
+      DISPATCH_SERVICE_URL: http://dispatch-service:3008
+    ports:
+      - "3012:3012"
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3012/api/docs || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+
+  # ─── GO SERVICES ───
+  # Go services use distroless images (no shell). Built as static binaries.
+  # For code changes, rebuild with: docker compose build <service> && docker compose up -d <service>
+
+  booking-service:
+    build:
+      context: ./booking-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/booking-service:latest
+    container_name: ruky-booking-service
+    environment:
+      <<: *go-env
+      PORT: 3004
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/booking_db?sslmode=disable
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ruky
+      DB_PASSWORD: ruky_dev_2024
+      DB_NAME: booking_db
+      DB_SSL_MODE: disable
+      MATCHING_SERVICE_URL: http://matching-service:3005
+      PRICING_SERVICE_URL: http://pricing-service:3006
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      USER_SERVICE_URL: http://user-service:3002
+      TRIP_START_WINDOW_MINUTES: 15
+      # Rutas compartidas por postulación: mínimo de pasajeros y plazo (horas
+      # antes de la salida) para que un conductor tome el horario.
+      TRIP_MIN_PASSENGERS_DEFAULT: 3
+      TRIP_MIN_PASSENGERS_CHECK_HOURS: 3
+    ports:
+      - "3004:3004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["NONE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app-network
+
+  matching-service:
+    build:
+      context: ./matching-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/matching-service:latest
+    container_name: ruky-matching-service
+    environment:
+      <<: *go-env
+      PORT: 3005
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/matching_db?sslmode=disable
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ruky
+      DB_PASSWORD: ruky_dev_2024
+      DB_NAME: matching_db
+      DB_SSL_MODE: disable
+      BOOKING_SERVICE_URL: http://booking-service:3004
+      LOCATION_SERVICE_URL: http://location-service:3007
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+    ports:
+      - "3005:3005"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["NONE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app-network
+
+  pricing-service:
+    build:
+      context: ./pricing-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/pricing-service:latest
+    container_name: ruky-pricing-service
+    environment:
+      <<: *go-env
+      PORT: 3006
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/pricing_db?sslmode=disable
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ruky
+      DB_PASSWORD: ruky_dev_2024
+      DB_NAME: pricing_db
+      DB_SSL_MODE: disable
+      MAPBOX_ACCESS_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+    ports:
+      - "3006:3006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["NONE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app-network
+
+  location-service:
+    build:
+      context: ./location-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/location-service:latest
+    container_name: ruky-location-service
+    environment:
+      <<: *go-env
+      PORT: 3007
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@timescaledb:5432/location_db?sslmode=disable
+      DB_HOST: timescaledb
+      DB_PORT: 5432
+      DB_USER: ruky
+      DB_PASSWORD: ruky_dev_2024
+      DB_NAME: location_db
+      DB_SSL_MODE: disable
+      BOOKING_SERVICE_URL: http://booking-service:3004
+      DISPATCH_SERVICE_URL: http://dispatch-service:3008
+    ports:
+      - "3007:3007"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["NONE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app-network
+
+  dispatch-service:
+    build:
+      context: ./dispatch-service
+      dockerfile: deployments/Dockerfile
+    image: ruky/dispatch-service:latest
+    container_name: ruky-dispatch-service
+    environment:
+      <<: *go-env
+      PORT: 3008
+      DATABASE_URL: postgresql://ruky:ruky_dev_2024@postgres:5432/dispatch_db?sslmode=disable
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ruky
+      DB_PASSWORD: ruky_dev_2024
+      DB_NAME: dispatch_db
+      DB_SSL_MODE: disable
+      PRICING_SERVICE_URL: http://pricing-service:3006
+      LOCATION_SERVICE_URL: http://location-service:3007
+      PAYMENT_SERVICE_URL: http://payment-service:3009
+      USER_SERVICE_URL: http://user-service:3002
+      # Admin parameter DISPATCH_SEARCH_WINDOW_MINUTES (Configuración → Parámetros)
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      MAPBOX_ACCESS_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
+      PRIVATE_RIDE_ENABLED: "true"
+      # Seeded by catalog-service prisma/seed.ts ("Privado Estándar")
+      PRIVATE_DEFAULT_CATEGORY_ID: c1000000-0000-4000-8000-000000000001
+    ports:
+      - "3008:3008"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["NONE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - app-network
+
+  # ─── FRONTEND ───
+  admin-web:
+    build:
+      context: ./admin-web
+      dockerfile: Dockerfile
+      target: development
+    image: ruky/admin-web:latest
+    container_name: ruky-admin-web
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./admin-web/src:/app/src
+      - ./admin-web/public:/app/public
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_MAPBOX_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
+      # vite.config.ts: proxy to the services by container name.
+      ADMIN_WEB_IN_DOCKER: "1"
+    depends_on:
+      admin-bff:
+        condition: service_healthy
+    networks:
+      - app-network
+
+volumes:
+  postgres_data:
+  catalog_uploads:
+  user_uploads:
+  payment_uploads:
+  timescale_data:
+  redis_data:
+  rabbitmq_data:
+
+networks:
+  app-network:
+    driver: bridge
+  monitoring:
+    driver: bridge

@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: postgres
+    version: v1
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ruky
+      component: postgres
+  template:
+    metadata:
+      labels:
+        app: ruky
+        component: postgres
+        version: v1
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: postgres
+          # PostGIS requerido por user_db y catalog_db (misma imagen que docker-compose)
+          image: postgis/postgis:16-3.4
+          ports:
+            - containerPort: 5432
+              name: postgresql
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ruky-secrets
+                  key: DB_PASSWORD
+            - name: POSTGRES_USER
+              value: ruky
+            - name: POSTGRES_DB
+              value: ruky_main
+            # Subdirectorio: la raíz del PVC puede traer lost+found y romper initdb
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - ruky
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - ruky
+            initialDelaySeconds: 30
+            periodSeconds: 10
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: postgres-init-scripts
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+        labels:
+          app: ruky
+          component: postgres
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-scripts
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: postgres
+    version: v1
+data:
+  01-create-databases.sh: |
+    #!/bin/bash
+    set -e
+
+    # Una base por servicio (ver CLAUDE.md / scripts/init-postgres.sh).
+    # location_db vive en TimescaleDB; admin-bff no usa base de datos.
+    DATABASES="auth_db user_db catalog_db booking_db matching_db pricing_db dispatch_db notification_db payment_db rating_db"
+
+    for db in $DATABASES; do
+      echo "Creating database: ${db}"
+      psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-EOSQL
+        SELECT 'CREATE DATABASE ${db}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '${db}')\gexec
+    EOSQL
+      psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${db}" <<-EOSQL
+        CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+    EOSQL
+    done
+
+    echo "All databases created successfully."
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: postgres
+    version: v1
+spec:
+  type: ClusterIP
+  selector:
+    app: ruky
+    component: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgresql

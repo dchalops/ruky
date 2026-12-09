@@ -1,0 +1,69 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Admin Web - Chrome",
+      "type": "pwa-chrome",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/admin-web/src",
+      "preLaunchTask": "admin-web: dev server"
+    },
+    {
+      "name": "Admin Web - Edge",
+      "type": "pwa-msedge",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/admin-web/src",
+      "preLaunchTask": "admin-web: dev server"
+    },
+    {
+      "name": "Ruky App - Android (Debug)",
+      "type": "dart",
+      "request": "launch",
+      "program": "ruky_app/lib/main.dart",
+      "cwd": "${workspaceFolder}/ruky_app",
+      "args": [
+        "--dart-define=FLAVOR=dev",
+        "--dart-define=PRIVATE_RIDE_ENABLED=true"
+      ]
+    },
+    {
+      "name": "Ruky App - Chrome (Web Debug)",
+      "type": "dart",
+      "request": "launch",
+      "program": "ruky_app/lib/main.dart",
+      "cwd": "${workspaceFolder}/ruky_app",
+      "deviceId": "chrome",
+      "args": [
+        "--dart-define=FLAVOR=dev",
+        "--dart-define=PRIVATE_RIDE_ENABLED=true",
+        "--web-port=8080"
+      ]
+    },
+    {
+      "name": "Ruky Driver - Android (Debug)",
+      "type": "dart",
+      "request": "launch",
+      "program": "ruky_driver/lib/main.dart",
+      "cwd": "${workspaceFolder}/ruky_driver",
+      "args": [
+        "--dart-define=FLAVOR=dev",
+        "--dart-define=PRIVATE_RIDE_ENABLED=true"
+      ]
+    },
+    {
+      "name": "Ruky Driver - Chrome (Web Debug)",
+      "type": "dart",
+      "request": "launch",
+      "program": "ruky_driver/lib/main.dart",
+      "cwd": "${workspaceFolder}/ruky_driver",
+      "deviceId": "chrome",
+      "args": [
+        "--dart-define=FLAVOR=dev",
+        "--dart-define=PRIVATE_RIDE_ENABLED=true",
+        "--web-port=8081"
+      ]
+    }
+  ]
+}

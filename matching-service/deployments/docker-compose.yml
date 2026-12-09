@@ -1,0 +1,78 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: matching-postgres
+    environment:
+      POSTGRES_USER: matching_user
+      POSTGRES_PASSWORD: matching_pass
+      POSTGRES_DB: matching_db
+    ports:
+      - '5436:5432'
+    volumes:
+      - matching_pgdata:/var/lib/postgresql/data
+      - ../../database/matching-service/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U matching_user -d matching_db']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: matching-redis
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    ports:
+      - '6383:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: matching-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: matching
+      RABBITMQ_DEFAULT_PASS: matching_pass
+    ports:
+      - '5676:5672'
+      - '15676:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'check_running']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  matching-service:
+    build:
+      context: ../
+      dockerfile: deployments/Dockerfile
+    container_name: matching-service
+    ports:
+      - '3005:3005'
+    environment:
+      PORT: 3005
+      ENVIRONMENT: production
+      DATABASE_URL: postgres://matching_user:matching_pass@postgres:5432/matching_db?sslmode=disable
+      DB_MAX_CONNS: 20
+      DB_MIN_CONNS: 5
+      REDIS_ADDR: redis:6379
+      RABBITMQ_URL: amqp://matching:matching_pass@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: matching.events
+      JWT_ACCESS_SECRET: change-me-in-production
+      CATALOG_SERVICE_URL: http://catalog-service:3003
+      BOOKING_SERVICE_URL: http://booking-service:3004
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  matching_pgdata:

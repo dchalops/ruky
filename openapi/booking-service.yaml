@@ -1,0 +1,2159 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Booking Service API
+  version: 1.0.0
+  description: |
+    Reservas de viajes compartidos de la plataforma Ruky.
+    Gestión de bookings, instancias de viaje (trip instances), operaciones de conductor
+    y administración. Servicio de ruta crítica en Go/Fiber.
+
+    Caso 5E — consume `driver.gps_timeout` (exchange location.events) para viajes compartidos
+    LOCKED/IN_PROGRESS aún asignados al conductor: intenta reasignar vía matching-service
+    (find-vehicle con token SERVICE {sub:"booking-service"}) y emite `trip.driver_reassigned`
+    {tripInstanceId, routeId, scheduleId, departureDate, departureTime, tripStatus, oldDriverId,
+    oldVehicleId, newDriverId, newVehicleId, reason:"GPS_TIMEOUT", passengerIds[], bookingIds[]}.
+    Sin reemplazo: IN_PROGRESS → `trip.emergency_no_driver` {tripInstanceId, routeId, driverId,
+    vehicleId, tripStatus, lastKnownLocation{lat,lng}, lastSeenAt, secondsWithoutGps,
+    passengerIds[], bookingIds[], reason:"GPS_TIMEOUT"} (máx. 1 alerta por viaje+conductor cada
+    15 min); LOCKED → viaje CANCELLED y reservas CANCELLED_SYSTEM con reembolso total
+    (`booking.emergency_cancelled` por reserva).
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3004
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Bookings
+    description: Creación, consulta y cancelación de reservas de pasajeros
+  - name: TripInstances
+    description: Operaciones del conductor sobre instancias de viaje
+  - name: Admin
+    description: Búsqueda y gestión administrativa de reservas
+  - name: DriverTrips
+    description: Ejecución del viaje por el conductor (rutas implementadas en /api/v1/trips y /api/v1/drivers/me)
+  - name: Internal
+    description: Lecturas agregadas para staff o el token de servicio de admin-bff (rol SERVICE)
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Bookings ──────────────────────────────────────────────
+  /api/v1/bookings:
+    post:
+      operationId: createBooking
+      tags: [Bookings]
+      summary: Crear reserva de viaje
+      description: |
+        Crea una nueva reserva para el usuario autenticado (CLIENT).
+        Se requiere la cabecera Idempotency-Key para garantizar idempotencia.
+        La reserva se crea en estado PENDING_PAYMENT y payment-service la procesa por
+        eventos (saga, ver payment-service.yaml): `booking.created` → payment.succeeded
+        (PENDING_PAYMENT → PAID → ASSIGNED si el viaje tiene conductor; emite booking.confirmed)
+        o payment.failed (→ CANCELLED_SYSTEM, asientos liberados; emite booking.payment_failed).
+        Efectivo: paymentMethodId = ca540000-0000-4000-8000-000000000000 (se confirma sin pasarela,
+        el conductor cobra al final). Si en 10 minutos no llega respuesta de pago, un barrido
+        cancela la reserva (CANCELLED_SYSTEM, reason PAYMENT_TIMEOUT) y emite booking.cancelled
+        con reembolso total. Al completar el viaje se emite `booking.completed` por cada reserva
+        abordada {bookingId, userId, driverId, tripInstanceId, routeId, lockedFare, finalFare,
+        currency, transactionId, completedAt} para liquidar el pago y la ganancia del conductor.
+        Errores de negocio: BOOKING_FULL, ROUTE_NOT_FOUND, SCHEDULE_NOT_FOUND,
+        FARE_EXPIRED, INVALID_STOP_COMBINATION, MAX_SEATS_EXCEEDED, DUPLICATE_BOOKING.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "Clave de idempotencia UUID v4 generada por el cliente"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBookingRequest"
+            example:
+              route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+              schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+              departure_date: "2026-05-10"
+              boarding_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+              alighting_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+              seats: 2
+              seatNumbers: [2, 4]   # opcional; omitido → se asignan los asientos libres más bajos
+              fare_quote_id: "e5f6a7b8-c9d0-1234-efab-345678901234"
+              payment_method_id: "f6a7b8c9-d0e1-2345-fabc-456789012345"
+      responses:
+        "201":
+          description: Reserva creada — estado PENDING_PAYMENT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "PENDING_PAYMENT"
+                locked_fare: "3.5000"
+                final_fare: null
+                currency: "USD"
+                payment_id: null
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Ruta, horario o parada no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                route_not_found:
+                  summary: Ruta no encontrada
+                  value:
+                    type: ROUTE_NOT_FOUND
+                    title: Ruta no encontrada
+                    status: 404
+                    detail: "La ruta solicitada no existe o no está activa"
+                    instance: "/api/v1/bookings"
+                schedule_not_found:
+                  summary: Horario no encontrado
+                  value:
+                    type: SCHEDULE_NOT_FOUND
+                    title: Horario no encontrado
+                    status: 404
+                    detail: "El horario solicitado no existe o no está activo para esta ruta"
+                    instance: "/api/v1/bookings"
+        "409":
+          description: Reserva duplicada para el mismo viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DUPLICATE_BOOKING
+                title: Reserva duplicada
+                status: 409
+                detail: "Ya tienes una reserva activa para este viaje"
+                instance: "/api/v1/bookings"
+        "422":
+          description: Validación de negocio fallida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                booking_full:
+                  summary: Sin asientos disponibles
+                  value:
+                    type: BOOKING_FULL
+                    title: Sin asientos disponibles
+                    status: 422
+                    detail: "No hay suficientes asientos disponibles para este viaje. Disponibles: 1, solicitados: 2"
+                    instance: "/api/v1/bookings"
+                fare_expired:
+                  summary: Cotización expirada
+                  value:
+                    type: FARE_EXPIRED
+                    title: Cotización expirada
+                    status: 422
+                    detail: "La cotización de tarifa ha expirado. Solicita una nueva cotización"
+                    instance: "/api/v1/bookings"
+                invalid_stop_combination:
+                  summary: Combinación de paradas inválida
+                  value:
+                    type: INVALID_STOP_COMBINATION
+                    title: Combinación de paradas inválida
+                    status: 422
+                    detail: "La parada de recogida y destino no son válidas para esta ruta"
+                    instance: "/api/v1/bookings"
+                max_seats_exceeded:
+                  summary: Máximo de asientos excedido
+                  value:
+                    type: MAX_SEATS_EXCEEDED
+                    title: Máximo de asientos excedido
+                    status: 422
+                    detail: "El máximo de asientos por reserva es 4"
+                    instance: "/api/v1/bookings"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    get:
+      operationId: listBookings
+      tags: [Bookings]
+      summary: Listar reservas (staff ve todas; otros roles solo las propias)
+      description: |
+        ADMIN, SUPER_ADMIN y SUPPORT ven todas las reservas y pueden filtrar por `userId`,
+        `driverId` y `vehicleId`; para cualquier otro rol estos filtros se ignoran y se listan
+        solo sus reservas.
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: status, in: query, schema: { type: string }, description: "Estados separados por comas" }
+        - { name: dateFrom, in: query, schema: { type: string, format: date } }
+        - { name: dateTo, in: query, schema: { type: string, format: date } }
+        - { name: search, in: query, schema: { type: string }, description: "Prefijo del ID de la reserva" }
+        - { name: sortDir, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
+        - { name: userId, in: query, schema: { type: string, format: uuid }, description: "Solo staff" }
+        - { name: driverId, in: query, schema: { type: string, format: uuid }, description: "Solo staff — filtra por trip_instances.driver_id" }
+        - { name: vehicleId, in: query, schema: { type: string, format: uuid }, description: "Solo staff — filtra por trip_instances.vehicle_id" }
+      responses:
+        "200":
+          description: "{data: BookingView[], total, page, limit, totalPages}"
+        "400": { description: INVALID_ID | INVALID_DATE }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/bookings/seat-map:
+    get:
+      tags: [Bookings]
+      summary: Mapa de asientos y unidad (vehículo + conductor) de un horario
+      description: |
+        Asientos del viaje al que se uniría una reserva nueva para routeId+scheduleId+date.
+        Si ya existe un trip_instance con cupo, devuelve sus asientos ocupados y la unidad
+        asignada (unit.status=ASSIGNED). Si no, pregunta a matching (dryRun, sin reservar
+        el vehículo) qué unidad tendría el viaje nuevo (unit.status=TENTATIVE) y todos los
+        asientos están libres. Asiento 1 = copiloto; luego filas traseras de izquierda a derecha.
+        El conductor se muestra como nombre + inicial del apellido; nunca teléfono ni ubicación.
+      parameters:
+        - { name: routeId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: scheduleId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        "200":
+          description: SeatMap
+          content:
+            application/json:
+              example:
+                tripInstanceId: "537adcb4-9e0f-4149-b9a1-c1c549e0b0c4"
+                capacity: 4
+                occupiedSeats: [1, 3]
+                availableSeats: 2
+                unit:
+                  status: ASSIGNED
+                  vehicle: { id: "304dd1b7-b7ac-4e75-84b4-61d813bb4d67", plate: PBA-1234, brand: Toyota, model: Corolla, year: 2023, color: Blanco, capacity: 4, photoUrl: /uploads/vehicles/seed-pba-1234.jpg }
+                  driver: { id: "d0000000-0000-4000-8000-000000000001", displayName: "Juan P.", avatarUrl: /api/v1/users/avatars/seed-driver-1.jpg, rating: 4.85, totalTrips: 214 }
+        "400": { description: VALIDATION_ERROR | INVALID_DATE }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: SCHEDULE_NOT_FOUND }
+
+  /api/v1/bookings/me:
+    get:
+      operationId: listMyBookings
+      tags: [Bookings]
+      summary: Listar mis reservas
+      description: |
+        Retorna las reservas del usuario autenticado (CLIENT o DRIVER).
+        Paginación cursor-based; filtros opcionales por estado y rango de fechas.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Estados separados por coma (ej: PAID,ON_BOARD,COMPLETED)"
+          example: "PAID,ON_BOARD"
+        - name: from_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: "Fecha inicio del rango (inclusive)"
+          example: "2026-05-01"
+        - name: to_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: "Fecha fin del rango (inclusive)"
+          example: "2026-05-31"
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Cursor opaco para la siguiente página"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista de reservas paginada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingListResponse"
+              example:
+                data:
+                  - id: "11111111-1111-4111-8111-111111111111"
+                    trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                    user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    seats: 2
+                    pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                    dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                    status: "PAID"
+                    locked_fare: "3.5000"
+                    final_fare: null
+                    currency: "USD"
+                    payment_id: "99999999-9999-4999-8999-999999999999"
+                    passenger_notes: null
+                    idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                    created_at: "2026-05-06T15:00:00Z"
+                    updated_at: "2026-05-06T15:01:00Z"
+                pagination:
+                  next_cursor: "eyJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9"
+                  has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/{id}:
+    get:
+      operationId: getBookingById
+      tags: [Bookings]
+      summary: Obtener reserva por ID
+      description: |
+        Retorna la reserva completa con datos del trip instance, paradas
+        y datos del conductor asignado (si existe).
+      parameters:
+        - $ref: "#/components/parameters/BookingId"
+      responses:
+        "200":
+          description: Detalle de la reserva
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingDetail"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "PAID"
+                locked_fare: "3.5000"
+                final_fare: null
+                currency: "USD"
+                payment_id: "99999999-9999-4999-8999-999999999999"
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:01:00Z"
+                trip_instance:
+                  id: "22222222-2222-4222-8222-222222222222"
+                  route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                  schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                  vehicle_id: "33333333-3333-4333-8333-333333333333"
+                  driver_id: "44444444-4444-4444-8444-444444444444"
+                  departure_date: "2026-05-10"
+                  departure_time: "07:30:00"
+                  status: "OPEN"
+                  passengers_count: 2
+                  capacity: 4
+                  created_at: "2026-05-06T15:00:00Z"
+                  updated_at: "2026-05-06T15:00:00Z"
+                driver:
+                  id: "44444444-4444-4444-8444-444444444444"
+                  first_name: "Juan"
+                  last_name: "Pérez"
+                  phone: "+593992345678"
+                  avatar_url: "https://cdn.ruky.ec/avatars/44444444.jpg"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Reserva no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Reserva no encontrada
+                status: 404
+                detail: "La reserva solicitada no existe o no tienes acceso"
+                instance: "/api/v1/bookings/11111111-1111-4111-8111-111111111111"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/{id}/cancel:
+    post:
+      operationId: cancelBooking
+      tags: [Bookings]
+      summary: Cancelar reserva
+      description: |
+        Cancela una reserva existente del usuario autenticado (CLIENT).
+        La tarifa de cancelación depende del tiempo restante antes de la salida:
+        - >= 60 min: sin cargo (FREE_60MIN)
+        - 30-59 min: 25% (FEE_25PCT)
+        - 15-29 min: 50% (FEE_50PCT)
+        - < 15 min: 100% (FEE_100PCT)
+        Errores de negocio: BOOKING_NOT_FOUND, BOOKING_ALREADY_CANCELLED, CANCELLATION_NOT_ALLOWED.
+      parameters:
+        - $ref: "#/components/parameters/BookingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelBookingRequest"
+            example:
+              reason: "Cambio de planes, no puedo viajar"
+      responses:
+        "200":
+          description: Reserva cancelada con detalle de política aplicada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelBookingResponse"
+              example:
+                booking:
+                  id: "11111111-1111-4111-8111-111111111111"
+                  status: "CANCELLED_CLIENT"
+                  updated_at: "2026-05-06T16:00:00Z"
+                cancellation:
+                  id: "55555555-5555-4555-8555-555555555555"
+                  booking_id: "11111111-1111-4111-8111-111111111111"
+                  cancelled_by: "CLIENT"
+                  reason: "Cambio de planes, no puedo viajar"
+                  policy_applied: "FREE_60MIN"
+                  refund_amount: "3.5000"
+                  fee_charged: "0.0000"
+                  created_at: "2026-05-06T16:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Reserva no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Reserva no encontrada
+                status: 404
+                detail: "La reserva solicitada no existe o no tienes acceso"
+                instance: "/api/v1/bookings/11111111-1111-4111-8111-111111111111/cancel"
+        "409":
+          description: Reserva ya cancelada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_ALREADY_CANCELLED
+                title: Reserva ya cancelada
+                status: 409
+                detail: "Esta reserva ya fue cancelada previamente"
+                instance: "/api/v1/bookings/11111111-1111-4111-8111-111111111111/cancel"
+        "422":
+          description: Cancelación no permitida
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: CANCELLATION_NOT_ALLOWED
+                title: Cancelación no permitida
+                status: 422
+                detail: "No se puede cancelar una reserva cuando el viaje está en progreso"
+                instance: "/api/v1/bookings/11111111-1111-4111-8111-111111111111/cancel"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/{id}/confirm-payment:
+    post:
+      operationId: confirmBookingPayment
+      tags: [Bookings]
+      x-internal: true
+      summary: Confirmar pago recibido (interno — payment-service)
+      description: |
+        Endpoint interno invocado por payment-service para confirmar que el pago
+        de una reserva fue procesado exitosamente. Actualiza el estado a PAID.
+        No expuesto a clientes externos.
+      parameters:
+        - $ref: "#/components/parameters/BookingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConfirmPaymentRequest"
+            example:
+              transaction_id: "txn_a1b2c3d4e5f6"
+              amount: "3.5000"
+              currency: "USD"
+      responses:
+        "200":
+          description: Pago confirmado — estado actualizado a PAID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "PAID"
+                locked_fare: "3.5000"
+                final_fare: "3.5000"
+                currency: "USD"
+                payment_id: "99999999-9999-4999-8999-999999999999"
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:01:00Z"
+        "404":
+          description: Reserva no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Reserva no encontrada
+                status: 404
+                detail: "La reserva solicitada no existe"
+                instance: "/api/v1/bookings/11111111-1111-4111-8111-111111111111/confirm-payment"
+
+  # ─── Trip Instances (Driver) ───────────────────────────────
+  /api/v1/bookings/trips/driver/me:
+    get:
+      operationId: listDriverTrips
+      tags: [TripInstances]
+      summary: Listar viajes asignados al conductor
+      description: |
+        Retorna los trip instances asignados al conductor autenticado (DRIVER).
+        Paginación cursor-based; filtros opcionales por fecha y estado.
+      parameters:
+        - name: date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: "Filtrar por fecha de salida"
+          example: "2026-05-10"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Estados separados por coma (ej: SCHEDULED,OPEN,IN_PROGRESS)"
+          example: "SCHEDULED,OPEN"
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Cursor opaco para la siguiente página"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista de trip instances del conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripInstanceListResponse"
+              example:
+                data:
+                  - id: "22222222-2222-4222-8222-222222222222"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                    vehicle_id: "33333333-3333-4333-8333-333333333333"
+                    driver_id: "44444444-4444-4444-8444-444444444444"
+                    departure_date: "2026-05-10"
+                    departure_time: "07:30:00"
+                    status: "OPEN"
+                    passengers_count: 2
+                    capacity: 4
+                    locked_at: null
+                    started_at: null
+                    completed_at: null
+                    cancelled_at: null
+                    cancel_reason: null
+                    created_at: "2026-05-06T15:00:00Z"
+                    updated_at: "2026-05-06T15:00:00Z"
+                pagination:
+                  next_cursor: null
+                  has_more: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/trips/{id}:
+    get:
+      operationId: getTripInstance
+      tags: [TripInstances]
+      summary: Obtener trip instance con manifiesto de pasajeros
+      description: |
+        Retorna el detalle del trip instance incluyendo la lista de bookings (manifiesto).
+        Disponible para el conductor asignado y roles administrativos.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200":
+          description: Trip instance con manifiesto de pasajeros
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripInstanceDetail"
+              example:
+                id: "22222222-2222-4222-8222-222222222222"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                vehicle_id: "33333333-3333-4333-8333-333333333333"
+                driver_id: "44444444-4444-4444-8444-444444444444"
+                departure_date: "2026-05-10"
+                departure_time: "07:30:00"
+                status: "OPEN"
+                passengers_count: 2
+                capacity: 4
+                locked_at: null
+                started_at: null
+                completed_at: null
+                cancelled_at: null
+                cancel_reason: null
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:00:00Z"
+                bookings:
+                  - id: "11111111-1111-4111-8111-111111111111"
+                    user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    seats: 2
+                    pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                    dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                    status: "PAID"
+                    passenger_notes: null
+                    passenger:
+                      id: "550e8400-e29b-41d4-a716-446655440000"
+                      first_name: "María"
+                      last_name: "García"
+                      phone: "+593991234567"
+                      avatar_url: null
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Trip instance no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "El trip instance solicitado no existe o no tienes acceso"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/trips/{id}/start:
+    post:
+      operationId: startTrip
+      tags: [TripInstances]
+      summary: Iniciar viaje
+      description: |
+        Marca el trip instance como IN_PROGRESS (DRIVER).
+        Valida que el conductor autenticado esté asignado al viaje y que
+        todas las condiciones previas se cumplan (estado OPEN o LOCKED).
+        Errores de negocio: TRIP_NOT_FOUND, DRIVER_NOT_ASSIGNED, TRIP_ALREADY_STARTED.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200":
+          description: Viaje iniciado — estado IN_PROGRESS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripInstance"
+              example:
+                id: "22222222-2222-4222-8222-222222222222"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                vehicle_id: "33333333-3333-4333-8333-333333333333"
+                driver_id: "44444444-4444-4444-8444-444444444444"
+                departure_date: "2026-05-10"
+                departure_time: "07:30:00"
+                status: "IN_PROGRESS"
+                passengers_count: 2
+                capacity: 4
+                locked_at: "2026-05-10T07:15:00Z"
+                started_at: "2026-05-10T07:30:00Z"
+                completed_at: null
+                cancelled_at: null
+                cancel_reason: null
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-10T07:30:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Conductor no asignado a este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_NOT_ASSIGNED
+                title: Conductor no asignado
+                status: 403
+                detail: "No estás asignado como conductor de este viaje"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/start"
+        "404":
+          description: Trip instance no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "El trip instance solicitado no existe"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/start"
+        "409":
+          description: Viaje ya iniciado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_ALREADY_STARTED
+                title: Viaje ya iniciado
+                status: 409
+                detail: "Este viaje ya fue iniciado previamente"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/start"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/trips/{id}/board:
+    post:
+      operationId: boardPassenger
+      tags: [TripInstances]
+      summary: Marcar pasajero como abordado
+      description: |
+        Marca una reserva como ON_BOARD dentro de un viaje en progreso (DRIVER).
+        El viaje debe estar en estado IN_PROGRESS.
+        Errores de negocio: TRIP_NOT_FOUND, DRIVER_NOT_ASSIGNED, TRIP_NOT_IN_PROGRESS,
+        PASSENGER_NOT_ON_TRIP, BOOKING_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PassengerActionRequest"
+            example:
+              booking_id: "11111111-1111-4111-8111-111111111111"
+      responses:
+        "200":
+          description: Pasajero marcado como abordado — estado ON_BOARD
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "ON_BOARD"
+                locked_fare: "3.5000"
+                final_fare: null
+                currency: "USD"
+                payment_id: "99999999-9999-4999-8999-999999999999"
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-10T07:35:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Conductor no asignado a este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_NOT_ASSIGNED
+                title: Conductor no asignado
+                status: 403
+                detail: "No estás asignado como conductor de este viaje"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/board"
+        "404":
+          description: Trip o booking no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                trip_not_found:
+                  summary: Viaje no encontrado
+                  value:
+                    type: TRIP_NOT_FOUND
+                    title: Viaje no encontrado
+                    status: 404
+                    detail: "El trip instance solicitado no existe"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/board"
+                booking_not_found:
+                  summary: Reserva no encontrada
+                  value:
+                    type: BOOKING_NOT_FOUND
+                    title: Reserva no encontrada
+                    status: 404
+                    detail: "La reserva indicada no existe"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/board"
+        "422":
+          description: Viaje no en progreso o pasajero no pertenece al viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                trip_not_in_progress:
+                  summary: Viaje no en progreso
+                  value:
+                    type: TRIP_NOT_IN_PROGRESS
+                    title: Viaje no en progreso
+                    status: 422
+                    detail: "El viaje debe estar en estado IN_PROGRESS para abordar pasajeros"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/board"
+                passenger_not_on_trip:
+                  summary: Pasajero no en el viaje
+                  value:
+                    type: PASSENGER_NOT_ON_TRIP
+                    title: Pasajero no pertenece a este viaje
+                    status: 422
+                    detail: "La reserva indicada no pertenece a este trip instance"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/board"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/trips/{id}/no-show:
+    post:
+      operationId: markNoShow
+      tags: [TripInstances]
+      summary: Marcar pasajero como no presentado
+      description: |
+        Marca una reserva como NO_SHOW dentro de un viaje en progreso (DRIVER).
+        El viaje debe estar en estado IN_PROGRESS.
+        Errores de negocio: TRIP_NOT_FOUND, DRIVER_NOT_ASSIGNED, TRIP_NOT_IN_PROGRESS,
+        PASSENGER_NOT_ON_TRIP, BOOKING_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PassengerActionRequest"
+            example:
+              booking_id: "11111111-1111-4111-8111-111111111111"
+      responses:
+        "200":
+          description: Pasajero marcado como no presentado — estado NO_SHOW
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "NO_SHOW"
+                locked_fare: "3.5000"
+                final_fare: "3.5000"
+                currency: "USD"
+                payment_id: "99999999-9999-4999-8999-999999999999"
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-10T07:45:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Conductor no asignado a este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_NOT_ASSIGNED
+                title: Conductor no asignado
+                status: 403
+                detail: "No estás asignado como conductor de este viaje"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/no-show"
+        "404":
+          description: Trip o booking no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                trip_not_found:
+                  summary: Viaje no encontrado
+                  value:
+                    type: TRIP_NOT_FOUND
+                    title: Viaje no encontrado
+                    status: 404
+                    detail: "El trip instance solicitado no existe"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/no-show"
+                booking_not_found:
+                  summary: Reserva no encontrada
+                  value:
+                    type: BOOKING_NOT_FOUND
+                    title: Reserva no encontrada
+                    status: 404
+                    detail: "La reserva indicada no existe"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/no-show"
+        "422":
+          description: Viaje no en progreso o pasajero no pertenece al viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                trip_not_in_progress:
+                  summary: Viaje no en progreso
+                  value:
+                    type: TRIP_NOT_IN_PROGRESS
+                    title: Viaje no en progreso
+                    status: 422
+                    detail: "El viaje debe estar en estado IN_PROGRESS para marcar no-show"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/no-show"
+                passenger_not_on_trip:
+                  summary: Pasajero no en el viaje
+                  value:
+                    type: PASSENGER_NOT_ON_TRIP
+                    title: Pasajero no pertenece a este viaje
+                    status: 422
+                    detail: "La reserva indicada no pertenece a este trip instance"
+                    instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/no-show"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/trips/{id}/complete:
+    post:
+      operationId: completeTrip
+      tags: [TripInstances]
+      summary: Completar viaje
+      description: |
+        Marca el trip instance como COMPLETED (DRIVER).
+        El viaje debe estar en estado IN_PROGRESS.
+        Dispara un evento de reconciliación de tarifas vía outbox.
+        Errores de negocio: TRIP_NOT_FOUND, DRIVER_NOT_ASSIGNED, TRIP_NOT_IN_PROGRESS.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200":
+          description: Viaje completado — reconciliación de tarifas disparada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripInstance"
+              example:
+                id: "22222222-2222-4222-8222-222222222222"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                schedule_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                vehicle_id: "33333333-3333-4333-8333-333333333333"
+                driver_id: "44444444-4444-4444-8444-444444444444"
+                departure_date: "2026-05-10"
+                departure_time: "07:30:00"
+                status: "COMPLETED"
+                passengers_count: 2
+                capacity: 4
+                locked_at: "2026-05-10T07:15:00Z"
+                started_at: "2026-05-10T07:30:00Z"
+                completed_at: "2026-05-10T08:15:00Z"
+                cancelled_at: null
+                cancel_reason: null
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-10T08:15:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Conductor no asignado a este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_NOT_ASSIGNED
+                title: Conductor no asignado
+                status: 403
+                detail: "No estás asignado como conductor de este viaje"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/complete"
+        "404":
+          description: Trip instance no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "El trip instance solicitado no existe"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/complete"
+        "422":
+          description: Viaje no en progreso
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_IN_PROGRESS
+                title: Viaje no en progreso
+                status: 422
+                detail: "El viaje debe estar en estado IN_PROGRESS para completarlo"
+                instance: "/api/v1/bookings/trips/22222222-2222-4222-8222-222222222222/complete"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin ─────────────────────────────────────────────────
+  /api/v1/bookings/admin/search:
+    get:
+      operationId: adminSearchBookings
+      tags: [Admin]
+      summary: Buscar reservas (admin)
+      description: |
+        Búsqueda avanzada de reservas para roles administrativos.
+        Roles permitidos: ADMIN, SUPER_ADMIN, SUPPORT.
+        Paginación cursor-based con múltiples filtros.
+      parameters:
+        - name: user_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por ID del pasajero"
+        - name: driver_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por ID del conductor"
+        - name: route_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por ID de ruta"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Estados separados por coma (ej: PAID,COMPLETED,CANCELLED_CLIENT)"
+          example: "PAID,COMPLETED"
+        - name: from_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: "Fecha inicio del rango (inclusive)"
+          example: "2026-05-01"
+        - name: to_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+          description: "Fecha fin del rango (inclusive)"
+          example: "2026-05-31"
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Cursor opaco para la siguiente página"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Resultados de búsqueda paginados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/bookings/admin/{id}/status:
+    patch:
+      operationId: adminForceStatusChange
+      tags: [Admin]
+      summary: Forzar cambio de estado (SUPER_ADMIN)
+      description: |
+        Permite a un SUPER_ADMIN forzar el cambio de estado de una reserva.
+        Se registra en booking_state_log con triggered_by = ADMIN.
+        Requiere motivo obligatorio para auditoría.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID de la reserva"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForceStatusChangeRequest"
+            example:
+              status: "REFUNDED"
+              reason: "Reembolso por error operativo — ticket SOF-1234"
+      responses:
+        "200":
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+              example:
+                id: "11111111-1111-4111-8111-111111111111"
+                trip_instance_id: "22222222-2222-4222-8222-222222222222"
+                user_id: "550e8400-e29b-41d4-a716-446655440000"
+                seats: 2
+                pickup_stop_id: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                dropoff_stop_id: "d4e5f6a7-b8c9-0123-defa-234567890123"
+                status: "REFUNDED"
+                locked_fare: "3.5000"
+                final_fare: "3.5000"
+                currency: "USD"
+                payment_id: "99999999-9999-4999-8999-999999999999"
+                passenger_notes: null
+                idempotency_key: "aabbccdd-eeff-4000-8000-112233445566"
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T18:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Reserva no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: BOOKING_NOT_FOUND
+                title: Reserva no encontrada
+                status: 404
+                detail: "La reserva solicitada no existe"
+                instance: "/api/v1/bookings/admin/11111111-1111-4111-8111-111111111111/status"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+# ===============================================================
+# COMPONENTS
+# ===============================================================
+  # ─── Driver trip execution (implemented routes) ───────────
+  /api/v1/trips/{id}:
+    get:
+      operationId: getDriverTripView
+      tags: [DriverTrips]
+      summary: Vista del conductor de un viaje (paradas + pasajeros)
+      description: |
+        Paradas ordenadas (nombres/coordenadas desde catalog-service, cache 60s) con su
+        progreso (PENDING/ARRIVED/DEPARTED) y los pasajeros con el estado de su reserva.
+        Si catalog-service no responde, `stopsAvailable=false` y las paradas se arman con los
+        IDs de las reservas. Acceso: conductor asignado o staff (ADMIN, SUPER_ADMIN, SUPPORT);
+        cualquier otro usuario recibe 404 TRIP_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200":
+          description: Vista del viaje
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverTripView"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: TRIP_NOT_FOUND
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/trips/{id}/start:
+    post:
+      operationId: startTrip
+      tags: [DriverTrips]
+      summary: Iniciar viaje (LOCKED → IN_PROGRESS)
+      description: |
+        Solo el conductor asignado. Un viaje OPEN se bloquea (OPEN → LOCKED, evento `trip.locked`)
+        si faltan ≤ TRIP_START_WINDOW_MINUTES (default 15) para la salida; antes responde
+        409 TRIP_START_TOO_EARLY. Las reservas PAID/ASSIGNED pasan a DRIVER_ON_WAY.
+        Emite `trip.started`.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200": { description: Trip instance actualizado }
+        "403": { description: TRIP_NOT_STARTABLE (no es el conductor asignado) }
+        "404": { description: TRIP_NOT_FOUND }
+        "409": { description: TRIP_NOT_LOCKED | TRIP_START_TOO_EARLY | CONFLICT }
+
+  /api/v1/trips/{id}/complete:
+    post:
+      operationId: completeTrip
+      tags: [DriverTrips]
+      summary: Finalizar viaje (IN_PROGRESS → COMPLETED)
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+      responses:
+        "200": { description: Trip instance actualizado }
+        "403": { description: DRIVER_NOT_ASSIGNED }
+        "409": { description: TRIP_NOT_IN_PROGRESS }
+
+  /api/v1/trips/{id}/passengers/{bookingId}/board:
+    post:
+      operationId: boardPassengerByPath
+      tags: [DriverTrips]
+      summary: Abordar pasajero (DRIVER_ARRIVED → ON_BOARD)
+      description: |
+        Variante con path params de `POST /api/v1/trips/{id}/board` (body `{bookingId}`), que
+        se mantiene. Solo el conductor asignado; el viaje debe estar IN_PROGRESS.
+        Emite `booking.boarded`.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+        - $ref: "#/components/parameters/BookingIdInPath"
+      responses:
+        "200": { description: Booking actualizado }
+        "400": { description: BOOKING_NOT_ON_TRIP | INVALID_STATE_TRANSITION }
+        "403": { description: DRIVER_NOT_ASSIGNED }
+        "409": { description: TRIP_NOT_IN_PROGRESS | CONFLICT }
+
+  /api/v1/trips/{id}/passengers/{bookingId}/no-show:
+    post:
+      operationId: markNoShowByPath
+      tags: [DriverTrips]
+      summary: Marcar no-show (DRIVER_ARRIVED → NO_SHOW)
+      description: |
+        Variante con path params de `POST /api/v1/trips/{id}/no-show`. Requiere que hayan
+        pasado NO_SHOW_WAIT_MINUTES (3) desde el DRIVER_ARRIVED de la reserva (registrado por
+        `stops/{stopId}/arrive`). Fee 50% del locked_fare. Emite `booking.no_show`.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+        - $ref: "#/components/parameters/BookingIdInPath"
+      responses:
+        "200": { description: NoShowResult }
+        "409": { description: NO_SHOW_WAIT_NOT_MET | TRIP_NOT_IN_PROGRESS }
+
+  /api/v1/trips/{id}/stops/{stopId}/arrive:
+    post:
+      operationId: arriveAtStop
+      tags: [DriverTrips]
+      summary: Registrar llegada a una parada
+      description: |
+        Viaje IN_PROGRESS; conductor asignado o ADMIN/SUPER_ADMIN. La parada debe pertenecer a la
+        ruta (validación omitida si catalog-service no responde). Las reservas confirmadas que
+        suben en la parada (PAID/ASSIGNED/DRIVER_ON_WAY) pasan a DRIVER_ARRIVED registrando cada
+        transición en booking_state_log: ese registro inicia el temporizador de no-show.
+        Idempotente (`alreadyRecorded=true`). Emite `trip.stop_arrived` y un
+        `trip.driver_arrived` por pasajero (payload plano string: passenger_id, booking_id,
+        trip_id, stop_id, driver_id, wait_minutes, arrived_at).
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+        - $ref: "#/components/parameters/StopId"
+      responses:
+        "200":
+          description: Resultado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StopActionResult"
+        "403": { description: DRIVER_NOT_ASSIGNED }
+        "404": { description: TRIP_NOT_FOUND | STOP_NOT_ON_ROUTE }
+        "409": { description: TRIP_NOT_IN_PROGRESS | CONFLICT }
+
+  /api/v1/trips/{id}/stops/{stopId}/depart:
+    post:
+      operationId: departStop
+      tags: [DriverTrips]
+      summary: Registrar salida de una parada
+      description: |
+        Rechaza con 409 PASSENGERS_PENDING_AT_STOP si alguna reserva confirmada de la parada
+        no fue abordada ni marcada no-show. Idempotente. Emite `trip.stop_departed`.
+        La vista del viaje avanza `currentStopIndex` a la siguiente parada no salida.
+      parameters:
+        - $ref: "#/components/parameters/TripInstanceId"
+        - $ref: "#/components/parameters/StopId"
+      responses:
+        "200":
+          description: Resultado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StopActionResult"
+        "403": { description: DRIVER_NOT_ASSIGNED }
+        "409": { description: PASSENGERS_PENDING_AT_STOP | TRIP_NOT_IN_PROGRESS }
+
+  /api/v1/drivers/me/next-trip:
+    get:
+      operationId: getMyNextTrip
+      tags: [DriverTrips]
+      summary: Viaje actual o siguiente del conductor
+      description: |
+        IN_PROGRESS primero, luego LOCKED, luego el SCHEDULED/OPEN más próximo con salida
+        ≥ ahora − 30 min (hora de Quito). Kong enruta esta ruta a booking-service.
+      responses:
+        "200":
+          description: Viaje
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverTripSummary"
+        "404": { description: NO_UPCOMING_TRIP }
+
+  /api/v1/drivers/me/schedule:
+    get:
+      operationId: getMySchedule
+      tags: [DriverTrips]
+      summary: Viajes asignados al conductor por rango de fechas
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+          description: "Default: hoy (America/Guayaquil)"
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+          description: "Default: from + 7 días. Rango máximo 31 días"
+      responses:
+        "200":
+          description: Viajes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/DriverTripSummary" }
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+        "400": { description: INVALID_DATE_RANGE }
+
+  # ─── Internal / staff aggregate reads (admin-bff) ─────────
+  /api/v1/bookings/count:
+    get:
+      operationId: countBookings
+      tags: [Internal]
+      summary: Conteo de reservas (KPIs del dashboard)
+      description: |
+        Requiere JWT con rol ADMIN, SUPER_ADMIN, SUPPORT o SERVICE (token de servicio de
+        admin-bff: {sub:"admin-bff", role:"SERVICE"}, HS256 con el secreto compartido).
+        Otros roles → 403. Los tokens SERVICE solo se aceptan en /bookings/count y /trips/active.
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+          description: "ACTIVE (PENDING_PAYMENT..ON_BOARD) o lista separada por comas"
+        - name: createdAfter
+          in: query
+          schema: { type: string }
+          description: "YYYY-MM-DD (medianoche America/Guayaquil) o RFC3339"
+        - name: createdBefore
+          in: query
+          schema: { type: string }
+        - name: dateFrom
+          in: query
+          schema: { type: string, format: date }
+          description: Fecha de salida desde
+        - name: dateTo
+          in: query
+          schema: { type: string, format: date }
+        - name: userId
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Conteo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+        "401": { description: Token ausente o inválido }
+        "403": { description: Rol no permitido }
+
+  /api/v1/trips/active:
+    get:
+      operationId: getActiveTripForDriver
+      tags: [Internal]
+      summary: Viaje activo (IN_PROGRESS, si no LOCKED) de un conductor
+      description: "JWT con rol ADMIN, SUPER_ADMIN, SUPPORT o SERVICE (igual que /bookings/count)."
+      parameters:
+        - name: driverId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: "`tripInstanceId` es null si no hay viaje activo"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tripInstanceId: { type: [string, "null"], format: uuid }
+                  driverId: { type: string, format: uuid }
+                  status: { $ref: "#/components/schemas/TripStatus" }
+                  routeId: { type: string, format: uuid }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Parameters ──────────────────────────────────────────────
+  parameters:
+    BookingId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID de la reserva (UUID v4)"
+
+    TripInstanceId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID del trip instance (UUID v4)"
+
+    BookingIdInPath:
+      name: bookingId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID de la reserva (UUID v4)"
+
+    StopId:
+      name: stopId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: "ID de la parada (catalog-service)"
+
+  # ─── Schemas ─────────────────────────────────────────────────
+  schemas:
+    # ─── Request Schemas ───────────────────────────────────────
+    CreateBookingRequest:
+      type: object
+      required: [route_id, schedule_id, departure_date, boarding_stop_id, alighting_stop_id, seats, fare_quote_id, payment_method_id]
+      properties:
+        route_id:
+          type: string
+          format: uuid
+          description: "ID de la ruta (catalog-service)"
+        schedule_id:
+          type: string
+          format: uuid
+          description: "ID del horario (catalog-service)"
+        departure_date:
+          type: string
+          format: date
+          description: "Fecha de salida deseada"
+        boarding_stop_id:
+          type: string
+          format: uuid
+          description: "ID de la parada de recogida (catalog-service)"
+        alighting_stop_id:
+          type: string
+          format: uuid
+          description: "ID de la parada de destino (catalog-service)"
+        seats:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: "Número de asientos a reservar (1-4)"
+        fare_quote_id:
+          type: string
+          format: uuid
+          description: "ID de la cotización de tarifa vigente"
+        payment_method_id:
+          type: string
+          format: uuid
+          description: "ID interno del método de pago (GET /api/v1/payments/methods). Efectivo: ca540000-0000-4000-8000-000000000000"
+
+    CancelBookingRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: "Motivo de la cancelación"
+
+    ConfirmPaymentRequest:
+      type: object
+      required: [transaction_id, amount, currency]
+      properties:
+        transaction_id:
+          type: string
+          description: "ID de la transacción en payment-service"
+        amount:
+          type: string
+          description: "Monto cobrado (formato decimal, ej: '3.5000')"
+        currency:
+          type: string
+          maxLength: 3
+          description: "Moneda ISO 4217"
+          example: "USD"
+
+    PassengerActionRequest:
+      type: object
+      required: [booking_id]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+          description: "ID de la reserva del pasajero"
+
+    ForceStatusChangeRequest:
+      type: object
+      required: [status, reason]
+      properties:
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, PAID, ASSIGNED, DRIVER_ON_WAY, DRIVER_ARRIVED, ON_BOARD, COMPLETED, CANCELLED_CLIENT, CANCELLED_SYSTEM, NO_SHOW, REFUNDED]
+          description: "Nuevo estado de la reserva"
+        reason:
+          type: string
+          maxLength: 500
+          description: "Motivo del cambio forzado (obligatorio para auditoría)"
+
+    # ─── Response / Entity Schemas ─────────────────────────────
+    Booking:
+      type: object
+      description: "Reserva individual de un pasajero en un viaje compartido"
+      required: [id, trip_instance_id, user_id, seats, pickup_stop_id, dropoff_stop_id, status, locked_fare, currency, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "FK al trip instance"
+        user_id:
+          type: string
+          format: uuid
+          description: "ID del pasajero (auth-service)"
+        seats:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: "Número de asientos reservados"
+        pickup_stop_id:
+          type: string
+          format: uuid
+          description: "Parada de recogida (catalog-service)"
+        dropoff_stop_id:
+          type: string
+          format: uuid
+          description: "Parada de destino (catalog-service)"
+        status:
+          $ref: "#/components/schemas/BookingStatus"
+        locked_fare:
+          type: string
+          description: "Tarifa cotizada al reservar (USD, formato decimal)"
+          example: "3.5000"
+        final_fare:
+          type: string
+          nullable: true
+          description: "Tarifa final cobrada (puede diferir tras reconciliación)"
+          example: "3.5000"
+        currency:
+          type: string
+          maxLength: 3
+          description: "Moneda ISO 4217"
+          example: "USD"
+        payment_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Referencia al pago en payment-service"
+        passenger_notes:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: "Notas del pasajero para el conductor"
+        idempotency_key:
+          type: string
+          nullable: true
+          maxLength: 100
+          description: "Clave de idempotencia (UUID v4 del cliente)"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación de la reserva"
+        updated_at:
+          type: string
+          format: date-time
+          description: "Última modificación"
+
+    BookingDetail:
+      type: object
+      description: "Reserva con datos expandidos del trip instance y conductor"
+      allOf:
+        - $ref: "#/components/schemas/Booking"
+        - type: object
+          properties:
+            trip_instance:
+              $ref: "#/components/schemas/TripInstance"
+            driver:
+              $ref: "#/components/schemas/DriverSummary"
+              nullable: true
+
+    BookingStatus:
+      type: string
+      enum: [PENDING_PAYMENT, PAID, ASSIGNED, DRIVER_ON_WAY, DRIVER_ARRIVED, ON_BOARD, COMPLETED, CANCELLED_CLIENT, CANCELLED_SYSTEM, NO_SHOW, REFUNDED]
+      description: "Estado de la reserva según máquina de estados"
+
+    TripInstance:
+      type: object
+      description: "Instancia concreta de un viaje programado en una fecha dada"
+      required: [id, route_id, schedule_id, departure_date, departure_time, status, passengers_count, capacity, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        route_id:
+          type: string
+          format: uuid
+          description: "Referencia a ruta (catalog-service)"
+        schedule_id:
+          type: string
+          format: uuid
+          description: "Referencia a horario (catalog-service)"
+        vehicle_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Vehículo asignado (catalog-service)"
+        driver_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Conductor asignado (auth-service)"
+        departure_date:
+          type: string
+          format: date
+          description: "Fecha del viaje"
+        departure_time:
+          type: string
+          pattern: '^\d{2}:\d{2}:\d{2}$'
+          description: "Hora de salida planificada (HH:MM:SS)"
+          example: "07:30:00"
+        status:
+          $ref: "#/components/schemas/TripStatus"
+        passengers_count:
+          type: integer
+          minimum: 0
+          description: "Asientos ocupados (desnormalizado)"
+        capacity:
+          type: integer
+          minimum: 1
+          description: "Capacidad total del vehículo"
+          example: 4
+        locked_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp cuando se cerró la venta de asientos"
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp de inicio real del viaje"
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp de finalización del viaje"
+        cancelled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp de cancelación"
+        cancel_reason:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: "Motivo de cancelación"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación del registro"
+        updated_at:
+          type: string
+          format: date-time
+          description: "Última modificación"
+
+    TripInstanceDetail:
+      type: object
+      description: "Trip instance con manifiesto de pasajeros (bookings)"
+      allOf:
+        - $ref: "#/components/schemas/TripInstance"
+        - type: object
+          properties:
+            bookings:
+              type: array
+              description: "Lista de reservas asociadas al viaje (manifiesto)"
+              items:
+                $ref: "#/components/schemas/BookingManifestEntry"
+
+    TripStatus:
+      type: string
+      enum: [SCHEDULED, OPEN, LOCKED, IN_PROGRESS, COMPLETED, CANCELLED]
+      description: "Estado del trip instance: SCHEDULED -> OPEN -> LOCKED -> IN_PROGRESS -> COMPLETED|CANCELLED"
+
+    BookingManifestEntry:
+      type: object
+      description: "Entrada del manifiesto de pasajeros (booking resumido con datos del pasajero)"
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        seats:
+          type: integer
+          minimum: 1
+          maximum: 4
+        pickup_stop_id:
+          type: string
+          format: uuid
+        dropoff_stop_id:
+          type: string
+          format: uuid
+        status:
+          $ref: "#/components/schemas/BookingStatus"
+        passenger_notes:
+          type: string
+          nullable: true
+        passenger:
+          $ref: "#/components/schemas/PassengerSummary"
+
+    BookingStateLog:
+      type: object
+      description: "Registro de auditoría de transición de estado de un booking"
+      required: [id, booking_id, to_status, triggered_by, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        booking_id:
+          type: string
+          format: uuid
+          description: "FK al booking"
+        from_status:
+          type: string
+          nullable: true
+          description: "Estado origen (null para creación)"
+        to_status:
+          type: string
+          description: "Estado destino"
+        triggered_by:
+          type: string
+          enum: [USER, SYSTEM, ADMIN, DRIVER]
+          description: "Origen de la transición"
+        actor_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "user_id del actor que provocó el cambio"
+        metadata:
+          type: object
+          nullable: true
+          description: "Datos adicionales de contexto (JSON)"
+        created_at:
+          type: string
+          format: date-time
+          description: "Timestamp de la transición"
+
+    CancellationInfo:
+      type: object
+      description: "Detalle de cancelación de una reserva (1:1 con bookings cancelados)"
+      required: [id, booking_id, cancelled_by, refund_amount, fee_charged, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "PK UUID v4"
+        booking_id:
+          type: string
+          format: uuid
+          description: "FK al booking (UNIQUE)"
+        cancelled_by:
+          type: string
+          enum: [CLIENT, DRIVER, SYSTEM, ADMIN]
+          description: "Quién canceló la reserva"
+        reason:
+          type: string
+          nullable: true
+          description: "Motivo de cancelación (texto libre)"
+        policy_applied:
+          type: string
+          nullable: true
+          enum: [FREE_60MIN, FEE_25PCT, FEE_50PCT, FEE_100PCT]
+          description: "Política de cancelación aplicada"
+        refund_amount:
+          type: string
+          description: "Monto reembolsado al cliente (USD)"
+          example: "3.5000"
+        fee_charged:
+          type: string
+          description: "Tarifa de cancelación cobrada (USD)"
+          example: "0.0000"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de la cancelación"
+
+    # ─── Embedded / Summary Schemas ────────────────────────────
+    DriverSummary:
+      type: object
+      description: "Datos resumidos del conductor asignado"
+      properties:
+        id:
+          type: string
+          format: uuid
+        first_name:
+          type: string
+        last_name:
+          type: string
+        phone:
+          type: string
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+
+    PassengerSummary:
+      type: object
+      description: "Datos resumidos del pasajero (para manifiesto del conductor)"
+      properties:
+        id:
+          type: string
+          format: uuid
+        first_name:
+          type: string
+        last_name:
+          type: string
+        phone:
+          type: string
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+
+    # ─── Pagination ────────────────────────────────────────────
+    Pagination:
+      type: object
+      description: "Metadatos de paginación cursor-based"
+      required: [next_cursor, has_more]
+      properties:
+        next_cursor:
+          type: string
+          nullable: true
+          description: "Cursor opaco para obtener la siguiente página (null si no hay más)"
+        has_more:
+          type: boolean
+          description: "Indica si existen más resultados"
+
+    # ─── List Responses ────────────────────────────────────────
+    BookingListResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Booking"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    TripInstanceListResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TripInstance"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    CancelBookingResponse:
+      type: object
+      description: "Respuesta de cancelación con booking actualizado y detalle de cancelación"
+      required: [booking, cancellation]
+      properties:
+        booking:
+          type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+            status:
+              $ref: "#/components/schemas/BookingStatus"
+            updated_at:
+              type: string
+              format: date-time
+        cancellation:
+          $ref: "#/components/schemas/CancellationInfo"
+
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    # ─── Error Schema (RFC 7807) ───────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: BOOKING_FULL, FARE_EXPIRED)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ────────────────────────────────────
+    # ─── Driver trip execution ─────────────────────────────────
+    DriverTripView:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        routeId: { type: string, format: uuid }
+        routeName: { type: string, description: "catalog-service; 'Ruta xxxxxxxx' si no responde" }
+        scheduleId: { type: string, format: uuid }
+        vehicleId: { type: string, format: uuid }
+        driverId: { type: string, format: uuid }
+        vehiclePlate: { type: [string, "null"] }
+        departureDate: { type: string, format: date }
+        departureTime: { type: string, example: "07:30" }
+        status: { $ref: "#/components/schemas/TripStatus" }
+        passengersCount: { type: integer }
+        capacity: { type: integer }
+        startedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        currentStopIndex:
+          type: [integer, "null"]
+          description: "Índice en `stops`: 0 antes de iniciar; primera parada no DEPARTED en curso; null al terminar"
+        stopsAvailable: { type: boolean }
+        noShowWaitMinutes: { type: integer, example: 3 }
+        stops:
+          type: array
+          items: { $ref: "#/components/schemas/TripStopView" }
+        passengers:
+          type: array
+          items: { $ref: "#/components/schemas/TripPassengerView" }
+
+    TripStopView:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        order: { type: integer, description: "sequence en catalog-service" }
+        address: { type: string }
+        status: { type: string, enum: [PENDING, ARRIVED, DEPARTED] }
+        arrivedAt: { type: string, format: date-time }
+        departedAt: { type: string, format: date-time }
+        boardingCount: { type: integer, description: "Asientos que suben (sin no-shows)" }
+        alightingCount: { type: integer }
+
+    TripPassengerView:
+      type: object
+      properties:
+        bookingId: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        passengerName: { type: string, description: "Etiqueta 'Pasajero N' (nombres en user-service)" }
+        boardingStopId: { type: string, format: uuid }
+        boardingStopName: { type: string }
+        alightingStopId: { type: string, format: uuid }
+        alightingStopName: { type: string }
+        passengers: { type: integer, description: Asientos }
+        status: { type: string, enum: [PENDING_PAYMENT, CONFIRMED, BOARDED, ALIGHTED, NO_SHOW] }
+        bookingStatus: { $ref: "#/components/schemas/BookingStatus" }
+        arrivedAt: { type: string, format: date-time, description: "Inicio del temporizador de no-show" }
+        passengerNotes: { type: string }
+
+    StopActionResult:
+      type: object
+      properties:
+        tripInstanceId: { type: string, format: uuid }
+        stopId: { type: string, format: uuid }
+        status: { type: string, enum: [ARRIVED, DEPARTED] }
+        at: { type: string, format: date-time }
+        passengersArrived:
+          type: array
+          items: { type: string, format: uuid }
+        noShowWaitMinutes: { type: integer }
+        alreadyRecorded: { type: boolean }
+
+    DriverTripSummary:
+      type: object
+      properties:
+        tripInstanceId: { type: string, format: uuid }
+        routeId: { type: string, format: uuid }
+        routeName: { type: string }
+        scheduleId: { type: string, format: uuid }
+        vehicleId: { type: string, format: uuid }
+        vehiclePlate: { type: [string, "null"] }
+        departureDate: { type: string, format: date }
+        departureTime: { type: string, example: "07:30" }
+        status: { $ref: "#/components/schemas/TripStatus" }
+        passengerCount: { type: integer }
+        totalSeats: { type: integer }
+        boardingStopName: { type: string, description: "Primera parada de la ruta (solo next-trip)" }
+
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/bookings/..."
+            errors:
+              - field: seats
+                message: "Debe ser entre 1 y 4"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/bookings/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/bookings/admin/..."
+
+    UnprocessableEntity:
+      description: "422 — Entidad no procesable"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNPROCESSABLE_ENTITY
+            title: Datos no procesables
+            status: 422
+            detail: "Los datos son sintácticamente correctos pero semánticamente inválidos"
+            instance: "/api/v1/bookings/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/bookings/..."

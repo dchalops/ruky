@@ -1,0 +1,1570 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Notification Service API
+  version: 1.0.0
+  description: |
+    Servicio de notificaciones de la plataforma Ruky.
+    Envío multicanal (PUSH, SMS, EMAIL, IN_APP), plantillas con interpolación {{variable}},
+    preferencias de usuario por categoría/canal y cola de trabajos con reintentos.
+
+    Implementado hoy: bandeja `/me`, unread-count, read-all, `{id}/read`, `/me/preferences`,
+    `/me/devices` y las rutas `/internal/*`. Las rutas `send`, `templates`, `preferences/*`
+    y `admin/jobs` describen el diseño objetivo y NO están implementadas.
+    Las notificaciones se generan principalmente desde eventos RabbitMQ (ver consumers).
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3011
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Notifications
+    description: Envío y consulta de notificaciones
+  - name: Templates
+    description: Gestión de plantillas de notificación
+  - name: Preferences
+    description: Preferencias de notificación por usuario
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Notifications — Send ──────────────────────────────────
+  /api/v1/notifications/send:
+    post:
+      operationId: sendNotification
+      tags: [Notifications]
+      x-internal: true
+      summary: Enviar notificación a un usuario
+      description: |
+        Endpoint interno para otros servicios. Envía una notificación al usuario
+        usando la plantilla indicada y el canal especificado.
+        Respeta las preferencias del usuario (salvo criticality CRITICAL).
+        Errores de negocio: TEMPLATE_NOT_FOUND, USER_NOT_FOUND, CHANNEL_DISABLED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendNotificationRequest"
+            example:
+              user_id: "550e8400-e29b-41d4-a716-446655440000"
+              template_key: "booking_confirmed"
+              channel: "PUSH"
+              variables:
+                driver_name: "Juan Pérez"
+                plate: "PBA-1234"
+                eta: "3 minutos"
+              criticality: "NORMAL"
+              metadata:
+                booking_id: "b001e400-e29b-41d4-a716-446655440099"
+      responses:
+        "202":
+          description: Notificación aceptada y encolada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SendNotificationResponse"
+              example:
+                notification_id: "n110e400-e29b-41d4-a716-446655440010"
+                status: "QUEUED"
+                channel: "PUSH"
+                created_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Plantilla o usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                template_not_found:
+                  summary: Plantilla no encontrada
+                  value:
+                    type: TEMPLATE_NOT_FOUND
+                    title: Plantilla no encontrada
+                    status: 404
+                    detail: "No existe una plantilla con key 'booking_confirmed_v2'"
+                    instance: "/api/v1/notifications/send"
+                user_not_found:
+                  summary: Usuario no encontrado
+                  value:
+                    type: USER_NOT_FOUND
+                    title: Usuario no encontrado
+                    status: 404
+                    detail: "No existe un usuario con id '550e8400-e29b-41d4-a716-446655440999'"
+                    instance: "/api/v1/notifications/send"
+        "409":
+          description: Canal deshabilitado por el usuario
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: CHANNEL_DISABLED
+                title: Canal deshabilitado
+                status: 409
+                detail: "El usuario ha deshabilitado las notificaciones PUSH para esta categoría"
+                instance: "/api/v1/notifications/send"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/notifications/send/bulk:
+    post:
+      operationId: sendBulkNotification
+      tags: [Notifications]
+      x-internal: true
+      summary: Enviar notificación a múltiples usuarios
+      description: |
+        Endpoint interno para envíos masivos. Crea un job de envío
+        para cada usuario en la lista.
+        Errores de negocio: TEMPLATE_NOT_FOUND.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkSendRequest"
+            example:
+              user_ids:
+                - "550e8400-e29b-41d4-a716-446655440000"
+                - "660e8400-e29b-41d4-a716-446655440001"
+                - "770e8400-e29b-41d4-a716-446655440002"
+              template_key: "promo_new"
+              channel: "PUSH"
+              variables:
+                promo_code: "RUKY20"
+                discount: "20%"
+              criticality: "LOW"
+      responses:
+        "202":
+          description: Job de envío masivo encolado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkSendResponse"
+              example:
+                job_id: "j220e400-e29b-41d4-a716-446655440020"
+                status: "QUEUED"
+                recipient_count: 3
+                created_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Plantilla no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_NOT_FOUND
+                title: Plantilla no encontrada
+                status: 404
+                detail: "No existe una plantilla con key 'promo_new_v2'"
+                instance: "/api/v1/notifications/send/bulk"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Notifications — Inbox (implemented; used by ruky_app) ──
+  /api/v1/notifications/me:
+    get:
+      operationId: listMyNotifications
+      tags: [Notifications]
+      summary: Bandeja de notificaciones del usuario autenticado
+      description: |
+        Paginación keyset por (createdAt, id). `cursor` = `nextCursor` de la página anterior
+        (id de la última notificación; también se acepta una fecha ISO). Por defecto canal IN_APP.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: unreadOnly, in: query, schema: { type: string, enum: ["true", "false"] } }
+        - { name: channel, in: query, schema: { type: string, enum: [PUSH, SMS, EMAIL, IN_APP] } }
+      responses:
+        "200":
+          description: Página de notificaciones
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InboxPage" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/notifications/me/unread-count:
+    get:
+      operationId: getMyUnreadCount
+      tags: [Notifications]
+      summary: Número de notificaciones IN_APP sin leer (badge)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count]
+                properties: { count: { type: integer } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/notifications/me/read-all:
+    patch:
+      operationId: markAllMyNotificationsRead
+      tags: [Notifications]
+      summary: Marcar todas mis notificaciones como leídas
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { updated: { type: integer } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/notifications/{id}/read:
+    patch:
+      operationId: markNotificationRead
+      tags: [Notifications]
+      summary: Marcar una notificación propia como leída
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Marcada como leída (no-op si no es del usuario) }
+        "400": { description: id no es UUID }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/notifications/me/preferences:
+    get:
+      operationId: getMyNotificationPreferences
+      tags: [Preferences]
+      summary: Preferencias por categoría y canal (con valores por defecto)
+      description: |
+        Categorías: TRANSACTIONAL (PUSH/EMAIL/SMS), SECURITY (PUSH/SMS, bloqueada),
+        REMINDER (PUSH/EMAIL), MARKETING (PUSH/EMAIL/SMS, opt-in). IN_APP siempre activo.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/PreferenceView" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      operationId: updateMyNotificationPreference
+      tags: [Preferences]
+      summary: Cambiar una preferencia
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PreferenceToggle" }
+      responses:
+        "200":
+          description: Preferencias actualizadas ({data})
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/PreferenceView" } }
+        "400": { description: Categoría/canal no soportado o categoría bloqueada (SECURITY) }
+    put:
+      operationId: replaceMyNotificationPreferences
+      tags: [Preferences]
+      summary: Cambiar varias preferencias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preferences]
+              properties:
+                preferences:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items: { $ref: "#/components/schemas/PreferenceToggle" }
+      responses:
+        "200": { description: "Preferencias actualizadas ({data})" }
+        "400": { description: Validación }
+
+  # ─── Device tokens (FCM registry) ─────────────────────────────
+  /api/v1/notifications/me/devices:
+    post:
+      operationId: registerMyDevice
+      tags: [Notifications]
+      summary: Registrar el token FCM del dispositivo
+      description: "app por defecto según el rol del JWT (DRIVER → DRIVER, resto → PASSENGER)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, minLength: 10, maxLength: 512 }
+                platform: { type: string, enum: [ANDROID, IOS, WEB] }
+                app: { type: string, enum: [PASSENGER, DRIVER] }
+      responses:
+        "200": { description: "{token, userId, platform, app}" }
+  /api/v1/notifications/me/devices/{token}:
+    delete:
+      operationId: unregisterMyDevice
+      tags: [Notifications]
+      summary: Eliminar un token FCM propio (logout)
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Eliminado }
+
+  # ─── Internal (service-to-service, not routed by Kong) ────────
+  /internal/device-tokens:
+    post:
+      operationId: internalRegisterDevice
+      tags: [Notifications]
+      summary: user-service reenvía /users/me/fcm-token y /drivers/me/fcm-token
+      security: [{ internalApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, token]
+              properties:
+                userId: { type: string, format: uuid }
+                token: { type: string, minLength: 10, maxLength: 512 }
+                platform: { type: string, enum: [ANDROID, IOS, WEB], description: "case-insensitive" }
+                app: { type: string, enum: [PASSENGER, DRIVER] }
+      responses:
+        "200": { description: "{token, userId, platform, app}" }
+        "401": { description: x-internal-api-key inválida (cuando INTERNAL_API_KEY está configurada) }
+  /internal/device-tokens/unregister:
+    post:
+      operationId: internalUnregisterDevice
+      tags: [Notifications]
+      security: [{ internalApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+                userId: { type: string, format: uuid }
+      responses:
+        "200": { description: "{removed: number}" }
+  /internal/notifications/send:
+    post:
+      operationId: internalSendNotification
+      tags: [Notifications]
+      summary: Enviar una notificación con plantilla (usado por rating-service)
+      security: [{ internalApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, templateKey]
+              properties:
+                userId: { type: string, format: uuid }
+                templateKey: { type: string }
+                variables: { type: object, additionalProperties: { type: string } }
+                channels: { type: array, items: { type: string, enum: [PUSH, SMS, EMAIL, IN_APP] } }
+                data: { type: object, additionalProperties: { type: string } }
+                idempotencyKey: { type: string, maxLength: 90 }
+                phone: { type: string }
+                email: { type: string }
+      responses:
+        "202": { description: "{accepted: true}" }
+        "404": { description: Plantilla no existe }
+
+  # ─── Templates ─────────────────────────────────────────────
+  /api/v1/notifications/templates:
+    get:
+      operationId: listTemplates
+      tags: [Templates]
+      summary: Listar plantillas de notificación
+      description: |
+        Retorna la lista de plantillas de notificación con paginación por cursor.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - name: channel
+          in: query
+          schema:
+            type: string
+            enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Filtrar por canal incluido en channel_defaults"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor opaco para paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de plantillas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateListResponse"
+              example:
+                data:
+                  - key: "booking_confirmed"
+                    channel_defaults: ["PUSH", "IN_APP"]
+                    title_es: "Reserva confirmada"
+                    title_en: "Booking confirmed"
+                    body_es: "Tu conductor {{driver_name}} ({{plate}}) llegará en {{eta}}"
+                    body_en: "Your driver {{driver_name}} ({{plate}}) will arrive in {{eta}}"
+                    variables: ["driver_name", "plate", "eta"]
+                    criticality: "NORMAL"
+                    active: true
+                    created_at: "2026-04-01T10:00:00Z"
+                    updated_at: "2026-04-15T12:00:00Z"
+                  - key: "payment_received"
+                    channel_defaults: ["IN_APP", "EMAIL"]
+                    title_es: "Pago recibido"
+                    title_en: "Payment received"
+                    body_es: "Se procesó tu pago de ${{amount}} correctamente"
+                    body_en: "Your payment of ${{amount}} was processed successfully"
+                    variables: ["amount"]
+                    criticality: "NORMAL"
+                    active: true
+                    created_at: "2026-04-01T10:00:00Z"
+                    updated_at: "2026-04-01T10:00:00Z"
+                cursor: "eyJrZXkiOiJwYXltZW50X3JlY2VpdmVkIn0="
+                has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    post:
+      operationId: createTemplate
+      tags: [Templates]
+      summary: Crear plantilla de notificación
+      description: |
+        Crea una nueva plantilla de notificación con soporte i18n.
+        Las plantillas usan interpolación {{variable}} en título y cuerpo.
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Errores de negocio: TEMPLATE_KEY_EXISTS.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTemplateRequest"
+            example:
+              key: "driver_approaching"
+              channel_defaults: ["PUSH", "IN_APP"]
+              title_es: "Conductor en camino"
+              title_en: "Driver approaching"
+              body_es: "{{driver_name}} está a {{eta}} de tu ubicación"
+              body_en: "{{driver_name}} is {{eta}} away from your location"
+              variables: ["driver_name", "eta"]
+              criticality: "HIGH"
+              description: "Notificación cuando el conductor se acerca al punto de recogida"
+      responses:
+        "201":
+          description: Plantilla creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationTemplate"
+              example:
+                key: "driver_approaching"
+                channel_defaults: ["PUSH", "IN_APP"]
+                title_es: "Conductor en camino"
+                title_en: "Driver approaching"
+                body_es: "{{driver_name}} está a {{eta}} de tu ubicación"
+                body_en: "{{driver_name}} is {{eta}} away from your location"
+                variables: ["driver_name", "eta"]
+                criticality: "HIGH"
+                active: true
+                created_at: "2026-05-06T15:00:00Z"
+                updated_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: La key de plantilla ya existe
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_KEY_EXISTS
+                title: Clave de plantilla duplicada
+                status: 409
+                detail: "Ya existe una plantilla con key 'driver_approaching'"
+                instance: "/api/v1/notifications/templates"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/notifications/templates/{key}:
+    get:
+      operationId: getTemplate
+      tags: [Templates]
+      summary: Obtener plantilla por key
+      description: |
+        Retorna una plantilla de notificación por su key única.
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Errores de negocio: TEMPLATE_NOT_FOUND.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 100
+          description: "Key única de la plantilla (ej: booking_confirmed)"
+      responses:
+        "200":
+          description: Plantilla encontrada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationTemplate"
+              example:
+                key: "booking_confirmed"
+                channel_defaults: ["PUSH", "IN_APP"]
+                title_es: "Reserva confirmada"
+                title_en: "Booking confirmed"
+                body_es: "Tu conductor {{driver_name}} ({{plate}}) llegará en {{eta}}"
+                body_en: "Your driver {{driver_name}} ({{plate}}) will arrive in {{eta}}"
+                variables: ["driver_name", "plate", "eta"]
+                criticality: "NORMAL"
+                active: true
+                created_at: "2026-04-01T10:00:00Z"
+                updated_at: "2026-04-15T12:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Plantilla no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_NOT_FOUND
+                title: Plantilla no encontrada
+                status: 404
+                detail: "No existe una plantilla con key 'booking_confirmed_v2'"
+                instance: "/api/v1/notifications/templates/booking_confirmed_v2"
+
+    put:
+      operationId: updateTemplate
+      tags: [Templates]
+      summary: Actualizar plantilla de notificación
+      description: |
+        Actualiza una plantilla existente por su key.
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Errores de negocio: TEMPLATE_NOT_FOUND.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 100
+          description: "Key única de la plantilla"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTemplateRequest"
+            example:
+              channel_defaults: ["PUSH", "IN_APP", "EMAIL"]
+              title_es: "Reserva confirmada"
+              title_en: "Booking confirmed"
+              body_es: "Tu conductor {{driver_name}} ({{plate}}) llegará en {{eta}}. Viaje #{{booking_id}}"
+              body_en: "Your driver {{driver_name}} ({{plate}}) will arrive in {{eta}}. Trip #{{booking_id}}"
+              variables: ["driver_name", "plate", "eta", "booking_id"]
+              criticality: "NORMAL"
+              active: true
+      responses:
+        "200":
+          description: Plantilla actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationTemplate"
+              example:
+                key: "booking_confirmed"
+                channel_defaults: ["PUSH", "IN_APP", "EMAIL"]
+                title_es: "Reserva confirmada"
+                title_en: "Booking confirmed"
+                body_es: "Tu conductor {{driver_name}} ({{plate}}) llegará en {{eta}}. Viaje #{{booking_id}}"
+                body_en: "Your driver {{driver_name}} ({{plate}}) will arrive in {{eta}}. Trip #{{booking_id}}"
+                variables: ["driver_name", "plate", "eta", "booking_id"]
+                criticality: "NORMAL"
+                active: true
+                created_at: "2026-04-01T10:00:00Z"
+                updated_at: "2026-05-06T15:10:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Plantilla no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_NOT_FOUND
+                title: Plantilla no encontrada
+                status: 404
+                detail: "No existe una plantilla con key 'booking_confirmed_v2'"
+                instance: "/api/v1/notifications/templates/booking_confirmed_v2"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    delete:
+      operationId: deleteTemplate
+      tags: [Templates]
+      summary: Eliminar plantilla de notificación
+      description: |
+        Elimina una plantilla por su key.
+        Requiere rol SUPER_ADMIN.
+        No se puede eliminar si hay notificaciones asociadas.
+        Errores de negocio: TEMPLATE_NOT_FOUND, TEMPLATE_IN_USE.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 100
+          description: "Key única de la plantilla"
+      responses:
+        "204":
+          description: Plantilla eliminada
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Plantilla no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_NOT_FOUND
+                title: Plantilla no encontrada
+                status: 404
+                detail: "No existe una plantilla con key 'old_template'"
+                instance: "/api/v1/notifications/templates/old_template"
+        "409":
+          description: Plantilla en uso por notificaciones existentes
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TEMPLATE_IN_USE
+                title: Plantilla en uso
+                status: 409
+                detail: "La plantilla 'booking_confirmed' está referenciada por 1420 notificaciones y no puede eliminarse"
+                instance: "/api/v1/notifications/templates/booking_confirmed"
+
+  # ─── Preferences ───────────────────────────────────────────
+  /api/v1/notifications/preferences/me:
+    get:
+      operationId: getMyPreferences
+      tags: [Preferences]
+      summary: Obtener mis preferencias de notificación
+      description: |
+        Retorna las preferencias de notificación del usuario autenticado
+        agrupadas por categoría y canal.
+      responses:
+        "200":
+          description: Preferencias del usuario
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferenceListResponse"
+              example:
+                data:
+                  - category: "TRANSACTIONAL"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "TRANSACTIONAL"
+                    channel: "EMAIL"
+                    enabled: true
+                  - category: "TRANSACTIONAL"
+                    channel: "SMS"
+                    enabled: false
+                  - category: "SECURITY"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "SECURITY"
+                    channel: "EMAIL"
+                    enabled: true
+                  - category: "MARKETING"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "MARKETING"
+                    channel: "EMAIL"
+                    enabled: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+    put:
+      operationId: updateMyPreferences
+      tags: [Preferences]
+      summary: Actualizar mis preferencias de notificación
+      description: |
+        Actualiza las preferencias de notificación del usuario autenticado.
+        Nota: Las notificaciones con criticality CRITICAL no pueden deshabilitarse.
+        Errores de negocio: CRITICAL_CANNOT_DISABLE.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePreferencesRequest"
+            example:
+              preferences:
+                - category: "MARKETING"
+                  channel: "PUSH"
+                  enabled: false
+                - category: "MARKETING"
+                  channel: "EMAIL"
+                  enabled: false
+                - category: "TRANSACTIONAL"
+                  channel: "SMS"
+                  enabled: true
+      responses:
+        "200":
+          description: Preferencias actualizadas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferenceListResponse"
+              example:
+                data:
+                  - category: "TRANSACTIONAL"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "TRANSACTIONAL"
+                    channel: "EMAIL"
+                    enabled: true
+                  - category: "TRANSACTIONAL"
+                    channel: "SMS"
+                    enabled: true
+                  - category: "SECURITY"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "SECURITY"
+                    channel: "EMAIL"
+                    enabled: true
+                  - category: "MARKETING"
+                    channel: "PUSH"
+                    enabled: false
+                  - category: "MARKETING"
+                    channel: "EMAIL"
+                    enabled: false
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: No se pueden deshabilitar notificaciones críticas
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: CRITICAL_CANNOT_DISABLE
+                title: No se pueden deshabilitar notificaciones críticas
+                status: 409
+                detail: "Las notificaciones de seguridad con criticality CRITICAL no pueden deshabilitarse"
+                instance: "/api/v1/notifications/preferences/me"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /api/v1/notifications/preferences/{user_id}:
+    get:
+      operationId: getUserPreferences
+      tags: [Preferences]
+      x-internal: true
+      summary: Obtener preferencias de un usuario
+      description: |
+        Retorna las preferencias de notificación de un usuario específico.
+        Endpoint interno o requiere rol ADMIN.
+        Errores de negocio: USER_NOT_FOUND.
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del usuario"
+      responses:
+        "200":
+          description: Preferencias del usuario
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferenceListResponse"
+              example:
+                data:
+                  - category: "TRANSACTIONAL"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "TRANSACTIONAL"
+                    channel: "EMAIL"
+                    enabled: true
+                  - category: "SECURITY"
+                    channel: "PUSH"
+                    enabled: true
+                  - category: "MARKETING"
+                    channel: "PUSH"
+                    enabled: false
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con id '550e8400-e29b-41d4-a716-446655440999'"
+                instance: "/api/v1/notifications/preferences/550e8400-e29b-41d4-a716-446655440999"
+
+  # ─── Jobs (Admin Monitoring) ───────────────────────────────
+  /api/v1/notifications/admin/jobs:
+    get:
+      operationId: listJobs
+      tags: [Notifications]
+      summary: Listar jobs de notificación
+      description: |
+        Retorna la lista de jobs de envío de notificaciones con paginación.
+        Permite filtrar por estado y rango de fechas.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, SUCCEEDED, FAILED, DEAD_LETTER]
+          description: "Filtrar por estado del job"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: "Fecha inicio (inclusive)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: "Fecha fin (inclusive)"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor opaco para paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de jobs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobListResponse"
+              example:
+                data:
+                  - id: "j330e400-e29b-41d4-a716-446655440030"
+                    notification_id: "n110e400-e29b-41d4-a716-446655440010"
+                    channel: "PUSH"
+                    status: "SUCCEEDED"
+                    attempts: 1
+                    max_attempts: 3
+                    last_error: null
+                    scheduled_at: "2026-05-06T15:00:00Z"
+                    processed_at: "2026-05-06T15:00:02Z"
+                    created_at: "2026-05-06T15:00:00Z"
+                  - id: "j330e400-e29b-41d4-a716-446655440031"
+                    notification_id: "n110e400-e29b-41d4-a716-446655440011"
+                    channel: "EMAIL"
+                    status: "FAILED"
+                    attempts: 3
+                    max_attempts: 3
+                    last_error: "SMTP connection refused"
+                    scheduled_at: "2026-05-06T14:30:00Z"
+                    processed_at: null
+                    created_at: "2026-05-06T14:30:00Z"
+                cursor: "eyJpZCI6ImozMzBlNDAwLi4uMDMxIn0="
+                has_more: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/notifications/admin/jobs/{id}:
+    get:
+      operationId: getJob
+      tags: [Notifications]
+      summary: Obtener detalle de un job de notificación
+      description: |
+        Retorna el detalle de un job de envío incluyendo estadísticas de entrega.
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Errores de negocio: JOB_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del job"
+      responses:
+        "200":
+          description: Detalle del job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationJob"
+              example:
+                id: "j330e400-e29b-41d4-a716-446655440030"
+                notification_id: "n110e400-e29b-41d4-a716-446655440010"
+                channel: "PUSH"
+                status: "SUCCEEDED"
+                attempts: 1
+                max_attempts: 3
+                last_error: null
+                scheduled_at: "2026-05-06T15:00:00Z"
+                processed_at: "2026-05-06T15:00:02Z"
+                created_at: "2026-05-06T15:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Job no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: JOB_NOT_FOUND
+                title: Job no encontrado
+                status: 404
+                detail: "No existe un job con id 'j330e400-e29b-41d4-a716-446655440099'"
+                instance: "/api/v1/notifications/admin/jobs/j330e400-e29b-41d4-a716-446655440099"
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    internalApiKey:
+      type: apiKey
+      in: header
+      name: x-internal-api-key
+      description: "Requerida solo si INTERNAL_API_KEY está configurada"
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    InboxNotification:
+      type: object
+      description: "Notificación tal como la consume ruky_app (AppNotification.fromJson)"
+      required: [id, channel, title, body, isRead, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        channel: { type: string, enum: [PUSH, SMS, EMAIL, IN_APP] }
+        templateKey: { type: string, nullable: true }
+        title: { type: string }
+        body: { type: string }
+        data: { type: object, nullable: true, description: "booking_id, trip_id, request_id, route, template_key..." }
+        isRead: { type: boolean }
+        readAt: { type: string, format: date-time, nullable: true }
+        route: { type: string, nullable: true, description: "Deep link GoRouter de la app pasajero (/trips/{bookingId}, /tracking/{bookingId}, /private-ride/tracking/{requestId}, /payment-methods)" }
+        imageUrl: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        sentAt: { type: string, format: date-time, nullable: true }
+    InboxPage:
+      type: object
+      required: [data, nextCursor, hasMore, total, unreadCount]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/InboxNotification" } }
+        nextCursor: { type: string, nullable: true }
+        hasMore: { type: boolean }
+        total: { type: integer }
+        unreadCount: { type: integer }
+    PreferenceView:
+      type: object
+      required: [category, channel, enabled, isLocked]
+      properties:
+        category: { type: string, enum: [TRANSACTIONAL, SECURITY, REMINDER, MARKETING] }
+        channel: { type: string, enum: [PUSH, SMS, EMAIL] }
+        enabled: { type: boolean }
+        isLocked: { type: boolean }
+    PreferenceToggle:
+      type: object
+      required: [category, channel, enabled]
+      properties:
+        category: { type: string, enum: [TRANSACTIONAL, SECURITY, REMINDER, MARKETING] }
+        channel: { type: string, enum: [PUSH, SMS, EMAIL] }
+        enabled: { type: boolean }
+    SendNotificationRequest:
+      type: object
+      required: [user_id, template_key, channel]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+          description: "ID del usuario destinatario"
+        template_key:
+          type: string
+          maxLength: 100
+          description: "Key de la plantilla (ej: booking_confirmed, trip_started)"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal de envío"
+        variables:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Variables para interpolación de la plantilla (ej: { driver_name: 'Juan' })"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          default: "NORMAL"
+          description: "Nivel de criticidad. CRITICAL ignora preferencias del usuario"
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Metadata adicional (booking_id, trip_id, etc.) para deep linking"
+
+    BulkSendRequest:
+      type: object
+      required: [user_ids, template_key, channel]
+      properties:
+        user_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 1000
+          description: "IDs de usuarios destinatarios (máx 1000)"
+        template_key:
+          type: string
+          maxLength: 100
+          description: "Key de la plantilla"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal de envío"
+        variables:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Variables para interpolación (compartidas para todos los destinatarios)"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          default: "NORMAL"
+          description: "Nivel de criticidad"
+
+    CreateTemplateRequest:
+      type: object
+      required: [key, channel_defaults, title_es, title_en, body_es, body_en, criticality]
+      properties:
+        key:
+          type: string
+          maxLength: 100
+          pattern: '^[a-z][a-z0-9_]*$'
+          description: "Clave única tipo slug (ej: booking_confirmed, trip_started)"
+        channel_defaults:
+          type: array
+          items:
+            type: string
+            enum: [PUSH, SMS, EMAIL, IN_APP]
+          minItems: 1
+          description: "Canales por defecto para esta plantilla"
+        title_es:
+          type: string
+          description: "Título en español (soporta {{variable}})"
+        title_en:
+          type: string
+          description: "Título en inglés (soporta {{variable}})"
+        body_es:
+          type: string
+          description: "Cuerpo en español (soporta {{variable}})"
+        body_en:
+          type: string
+          description: "Cuerpo en inglés (soporta {{variable}})"
+        variables:
+          type: array
+          items:
+            type: string
+          description: "Lista de variables esperadas (ej: ['driver_name', 'plate', 'eta'])"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          description: "Criticidad por defecto de notificaciones creadas con esta plantilla"
+        description:
+          type: string
+          maxLength: 500
+          description: "Descripción interna de la plantilla"
+
+    UpdateTemplateRequest:
+      type: object
+      properties:
+        channel_defaults:
+          type: array
+          items:
+            type: string
+            enum: [PUSH, SMS, EMAIL, IN_APP]
+          minItems: 1
+          description: "Canales por defecto"
+        title_es:
+          type: string
+          description: "Título en español"
+        title_en:
+          type: string
+          description: "Título en inglés"
+        body_es:
+          type: string
+          description: "Cuerpo en español"
+        body_en:
+          type: string
+          description: "Cuerpo en inglés"
+        variables:
+          type: array
+          items:
+            type: string
+          description: "Variables esperadas"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          description: "Criticidad por defecto"
+        active:
+          type: boolean
+          description: "Activar/desactivar plantilla"
+        description:
+          type: string
+          maxLength: 500
+          description: "Descripción interna"
+
+    UpdatePreferencesRequest:
+      type: object
+      required: [preferences]
+      properties:
+        preferences:
+          type: array
+          items:
+            $ref: "#/components/schemas/PreferenceInput"
+          description: "Lista de preferencias a actualizar"
+
+    PreferenceInput:
+      type: object
+      required: [category, channel, enabled]
+      properties:
+        category:
+          type: string
+          enum: [TRANSACTIONAL, SECURITY, MARKETING]
+          description: "Categoría de notificación"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal"
+        enabled:
+          type: boolean
+          description: "true = habilitado, false = deshabilitado"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    SendNotificationResponse:
+      type: object
+      required: [notification_id, status, channel, created_at]
+      properties:
+        notification_id:
+          type: string
+          format: uuid
+          description: "ID de la notificación creada"
+        status:
+          type: string
+          enum: [QUEUED]
+          description: "Estado inicial de la notificación"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal de envío"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación"
+
+    BulkSendResponse:
+      type: object
+      required: [job_id, status, recipient_count, created_at]
+      properties:
+        job_id:
+          type: string
+          format: uuid
+          description: "ID del job de envío masivo"
+        status:
+          type: string
+          enum: [QUEUED]
+          description: "Estado inicial del job"
+        recipient_count:
+          type: integer
+          description: "Cantidad de destinatarios encolados"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación del job"
+
+    Notification:
+      type: object
+      description: "Notificación enviada o pendiente de envío"
+      required: [id, template_key, title, body, channel, read, criticality, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "ID único de la notificación"
+        template_key:
+          type: string
+          maxLength: 100
+          nullable: true
+          description: "Key de la plantilla usada (null si fue custom)"
+        title:
+          type: string
+          description: "Título renderizado (variables ya sustituidas)"
+        body:
+          type: string
+          description: "Cuerpo renderizado"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal de envío"
+        read:
+          type: boolean
+          description: "true si el usuario ha leído la notificación"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          description: "Nivel de criticidad"
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+          nullable: true
+          description: "Metadata adicional (booking_id, trip_id, etc.)"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación"
+
+    NotificationTemplate:
+      type: object
+      description: "Plantilla de notificación con soporte i18n"
+      required: [key, channel_defaults, title_es, title_en, body_es, body_en, criticality, active, created_at, updated_at]
+      properties:
+        key:
+          type: string
+          maxLength: 100
+          description: "Clave única de la plantilla"
+        channel_defaults:
+          type: array
+          items:
+            type: string
+            enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canales por defecto"
+        title_es:
+          type: string
+          description: "Título en español (soporta {{variable}})"
+        title_en:
+          type: string
+          description: "Título en inglés (soporta {{variable}})"
+        body_es:
+          type: string
+          description: "Cuerpo en español (soporta {{variable}})"
+        body_en:
+          type: string
+          description: "Cuerpo en inglés (soporta {{variable}})"
+        variables:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: "Variables esperadas por la plantilla"
+        criticality:
+          type: string
+          enum: [LOW, NORMAL, HIGH, CRITICAL]
+          description: "Criticidad por defecto"
+        active:
+          type: boolean
+          description: "true = plantilla activa"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación"
+        updated_at:
+          type: string
+          format: date-time
+          description: "Última modificación"
+
+    NotificationPreference:
+      type: object
+      description: "Preferencia de notificación por categoría y canal"
+      required: [category, channel, enabled]
+      properties:
+        category:
+          type: string
+          enum: [TRANSACTIONAL, SECURITY, MARKETING]
+          description: "Categoría de notificación"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal"
+        enabled:
+          type: boolean
+          description: "true = usuario desea recibir este tipo por este canal"
+
+    NotificationJob:
+      type: object
+      description: "Job de envío de notificación en la cola de procesamiento"
+      required: [id, notification_id, channel, status, attempts, max_attempts, scheduled_at, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: "ID único del job"
+        notification_id:
+          type: string
+          format: uuid
+          description: "ID de la notificación asociada"
+        channel:
+          type: string
+          enum: [PUSH, SMS, EMAIL, IN_APP]
+          description: "Canal de envío del job"
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, SUCCEEDED, FAILED, DEAD_LETTER]
+          description: "Estado del job"
+        attempts:
+          type: integer
+          description: "Intentos realizados"
+        max_attempts:
+          type: integer
+          description: "Máximo de intentos permitidos"
+        last_error:
+          type: string
+          nullable: true
+          description: "Último error de envío"
+        scheduled_at:
+          type: string
+          format: date-time
+          description: "Fecha programada de envío"
+        processed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Fecha de envío exitoso"
+        created_at:
+          type: string
+          format: date-time
+          description: "Fecha de creación del job"
+
+    ReadAllResponse:
+      type: object
+      required: [updated_count]
+      properties:
+        updated_count:
+          type: integer
+          description: "Cantidad de notificaciones marcadas como leídas"
+
+    NotificationListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Notification"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página (null si no hay más)"
+        has_more:
+          type: boolean
+          description: "true si existen más resultados"
+
+    TemplateListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/NotificationTemplate"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si existen más resultados"
+
+    PreferenceListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/NotificationPreference"
+
+    JobListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/NotificationJob"
+        cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página"
+        has_more:
+          type: boolean
+          description: "true si existen más resultados"
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: TEMPLATE_NOT_FOUND, CHANNEL_DISABLED)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/notifications/..."
+            errors:
+              - field: template_key
+                message: "template_key es requerido"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/notifications/me"
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/notifications/templates"
+
+    UnprocessableEntity:
+      description: "422 — Entidad no procesable"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNPROCESSABLE_ENTITY
+            title: Datos no procesables
+            status: 422
+            detail: "Los datos son sintácticamente correctos pero semánticamente inválidos"
+            instance: "/api/v1/notifications/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/notifications/..."

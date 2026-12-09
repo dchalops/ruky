@@ -1,0 +1,875 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Matching Service API
+  version: 1.0.0
+  description: |
+    Servicio de matching conductor-viaje de la plataforma Ruky.
+    Asignación inteligente basada en scoring (proximidad 40%, rating 30%,
+    tasa de rechazo 20%, coincidencia de rumbo 10%), reasignación automática
+    y auditoría completa de decisiones.
+    Todos los endpoints son internos (service-to-service) excepto la consulta de auditoría.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3005
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Matching
+    description: Asignación y reasignación de conductores a trip instances
+  - name: Audit
+    description: Consulta del log de auditoría de matching
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Matching ──────────────────────────────────────────────
+  /api/v1/matching/assign:
+    post:
+      operationId: assignDriverToTrip
+      tags: [Matching]
+      x-internal: true
+      security: []
+      summary: Asignar conductor a trip instance
+      description: |
+        Busca el mejor conductor disponible usando scoring ponderado:
+        proximidad 40%, rating 30%, tasa de rechazo 20%, coincidencia de rumbo 10%.
+        Valida que el conductor tenga un vehículo aprobado en la categoría requerida.
+        Llamado internamente desde booking-service.
+        Errores de negocio: NO_DRIVER_AVAILABLE, TRIP_ALREADY_ASSIGNED, INVALID_TRIP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssignDriverRequest"
+            example:
+              trip_instance_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+              route_id: "r0001111-2222-3333-4444-555566667777"
+              departure_time: "2026-05-06T07:30:00Z"
+              required_capacity: 12
+              preferred_vehicle_category_id: "cat-van-001"
+      responses:
+        "200":
+          description: Conductor asignado exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssignDriverResponse"
+              example:
+                assignment_id: "asg-11111111-2222-3333-4444-555566667777"
+                driver_id: "drv-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                vehicle_id: "veh-ffffffff-1111-2222-3333-444455556666"
+                driver_name: "Carlos Mendoza"
+                vehicle_info: "Toyota HiAce 2023 — Placa ABC-1234"
+                eta_minutes: 8
+                score_breakdown:
+                  proximity: 0.92
+                  rating: 0.85
+                  rejection_rate: 0.95
+                  heading: 0.78
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Trip instance no válido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_TRIP
+                title: Trip instance no válido
+                status: 404
+                detail: "El trip_instance_id proporcionado no existe o no está activo"
+                instance: "/api/v1/matching/assign"
+        "409":
+          description: Trip ya tiene conductor asignado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_ALREADY_ASSIGNED
+                title: Trip ya asignado
+                status: 409
+                detail: "El trip instance a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d ya tiene un conductor asignado"
+                instance: "/api/v1/matching/assign"
+        "422":
+          description: No hay conductores disponibles
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NO_DRIVER_AVAILABLE
+                title: Sin conductores disponibles
+                status: 422
+                detail: "No se encontró ningún conductor disponible que cumpla los criterios de capacidad y categoría"
+                instance: "/api/v1/matching/assign"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/matching/assign/{id}/reassign:
+    post:
+      operationId: reassignTrip
+      tags: [Matching]
+      x-internal: true
+      security: []
+      summary: Reasignar trip a un conductor diferente
+      description: |
+        Busca un conductor alternativo excluyendo los conductores indicados.
+        Aplica la misma lógica de scoring ponderado que la asignación original.
+        Máximo de reasignaciones configurable por política del sistema.
+        Errores de negocio: ASSIGNMENT_NOT_FOUND, NO_ALTERNATIVE_DRIVER, MAX_REASSIGNMENTS_EXCEEDED.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: ID de la asignación original
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReassignRequest"
+            example:
+              reason: "Conductor no respondió en 15 segundos"
+              exclude_driver_ids:
+                - "drv-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+      responses:
+        "200":
+          description: Trip reasignado a nuevo conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssignDriverResponse"
+              example:
+                assignment_id: "asg-22222222-3333-4444-5555-666677778888"
+                driver_id: "drv-bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+                vehicle_id: "veh-99999999-8888-7777-6666-555544443333"
+                driver_name: "Ana Rodríguez"
+                vehicle_info: "Kia Carnival 2024 — Placa XYZ-5678"
+                eta_minutes: 12
+                score_breakdown:
+                  proximity: 0.78
+                  rating: 0.90
+                  rejection_rate: 0.88
+                  heading: 0.65
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Asignación no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ASSIGNMENT_NOT_FOUND
+                title: Asignación no encontrada
+                status: 404
+                detail: "No existe una asignación con el ID proporcionado"
+                instance: "/api/v1/matching/assign/{id}/reassign"
+        "409":
+          description: Máximo de reasignaciones alcanzado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: MAX_REASSIGNMENTS_EXCEEDED
+                title: Máximo de reasignaciones excedido
+                status: 409
+                detail: "Se alcanzó el límite de 3 reasignaciones para este trip instance"
+                instance: "/api/v1/matching/assign/{id}/reassign"
+        "422":
+          description: No hay conductor alternativo disponible
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NO_ALTERNATIVE_DRIVER
+                title: Sin conductor alternativo
+                status: 422
+                detail: "No se encontró un conductor alternativo disponible tras excluir los conductores previos"
+                instance: "/api/v1/matching/assign/{id}/reassign"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/matching/assignments/{id}:
+    get:
+      operationId: getAssignment
+      tags: [Matching]
+      x-internal: true
+      security: []
+      summary: Obtener detalle de una asignación
+      description: |
+        Retorna la asignación completa incluyendo el historial de intentos.
+        Llamado internamente por otros servicios para consultar el estado de una asignación.
+        Errores de negocio: ASSIGNMENT_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: ID de la asignación
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Detalle de la asignación con historial de intentos
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssignmentDetail"
+              example:
+                id: "asg-11111111-2222-3333-4444-555566667777"
+                booking_id: "bkg-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                trip_instance_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+                vehicle_id: "veh-ffffffff-1111-2222-3333-444455556666"
+                driver_id: "drv-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                sequence_in_trip: 3
+                assigned_at: "2026-05-06T07:15:00Z"
+                reassigned_at: null
+                reassigned_by: null
+                created_at: "2026-05-06T07:15:00Z"
+                updated_at: "2026-05-06T07:15:00Z"
+                attempts:
+                  - id: "att-11111111-aaaa-bbbb-cccc-dddddddddddd"
+                    booking_id: "bkg-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    trip_instance_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+                    outcome: "SUCCESS"
+                    error_detail: null
+                    duration_ms: 245
+                    created_at: "2026-05-06T07:15:00Z"
+        "404":
+          description: Asignación no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ASSIGNMENT_NOT_FOUND
+                title: Asignación no encontrada
+                status: 404
+                detail: "No existe una asignación con el ID proporcionado"
+                instance: "/api/v1/matching/assignments/{id}"
+
+  /api/v1/matching/assignments/{id}/reject:
+    post:
+      operationId: rejectAssignment
+      tags: [Matching]
+      x-internal: true
+      security: []
+      summary: Rechazar asignación de conductor
+      description: |
+        El conductor rechaza la asignación explícitamente o por timeout (15 segundos sin respuesta).
+        Dispara automáticamente un intento de reasignación con el conductor actual excluido.
+        Errores de negocio: ASSIGNMENT_NOT_FOUND, ASSIGNMENT_ALREADY_REJECTED.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: ID de la asignación a rechazar
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RejectAssignmentRequest"
+            example:
+              reason: "TIMEOUT"
+      responses:
+        "200":
+          description: Asignación rechazada — reasignación en curso
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RejectAssignmentResponse"
+              example:
+                rejected: true
+                reassignment_triggered: true
+                message: "Asignación rechazada. Se está buscando un conductor alternativo"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Asignación no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ASSIGNMENT_NOT_FOUND
+                title: Asignación no encontrada
+                status: 404
+                detail: "No existe una asignación con el ID proporcionado"
+                instance: "/api/v1/matching/assignments/{id}/reject"
+        "409":
+          description: Asignación ya fue rechazada previamente
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ASSIGNMENT_ALREADY_REJECTED
+                title: Asignación ya rechazada
+                status: 409
+                detail: "Esta asignación ya fue rechazada anteriormente"
+                instance: "/api/v1/matching/assignments/{id}/reject"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Audit ─────────────────────────────────────────────────
+  /api/v1/matching/audit:
+    get:
+      operationId: queryMatchingAudit
+      tags: [Audit]
+      summary: Consultar log de auditoría de matching
+      description: |
+        Retorna entradas paginadas del log de auditoría de matching.
+        Solo accesible para roles ADMIN y SUPER_ADMIN.
+        Soporta filtros por trip_instance_id, driver_id, acción y rango de fechas.
+        Paginación por cursor.
+      parameters:
+        - name: trip_instance_id
+          in: query
+          required: false
+          description: Filtrar por trip instance
+          schema:
+            type: string
+            format: uuid
+        - name: driver_id
+          in: query
+          required: false
+          description: Filtrar por conductor
+          schema:
+            type: string
+            format: uuid
+        - name: action
+          in: query
+          required: false
+          description: Filtrar por tipo de acción
+          schema:
+            type: string
+            enum: [ASSIGNED, REASSIGNED, UNASSIGNED]
+        - name: from_date
+          in: query
+          required: false
+          description: Inicio del rango de fechas (inclusive)
+          schema:
+            type: string
+            format: date-time
+        - name: to_date
+          in: query
+          required: false
+          description: Fin del rango de fechas (inclusive)
+          schema:
+            type: string
+            format: date-time
+        - name: cursor
+          in: query
+          required: false
+          description: Cursor opaco para paginación (valor de id de la última entrada)
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Cantidad máxima de resultados por página
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Lista paginada de entradas de auditoría
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditListResponse"
+              example:
+                data:
+                  - id: "aud-11111111-aaaa-bbbb-cccc-dddddddddddd"
+                    trip_instance_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+                    driver_id: "drv-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    action: "ASSIGNED"
+                    details:
+                      score_breakdown:
+                        proximity: 0.92
+                        rating: 0.85
+                        rejection_rate: 0.95
+                        heading: 0.78
+                      vehicle_id: "veh-ffffffff-1111-2222-3333-444455556666"
+                    created_at: "2026-05-06T07:15:00Z"
+                  - id: "aud-22222222-aaaa-bbbb-cccc-dddddddddddd"
+                    trip_instance_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+                    driver_id: "drv-bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+                    action: "REASSIGNED"
+                    details:
+                      reason: "Conductor no respondió en 15 segundos"
+                      previous_driver_id: "drv-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    created_at: "2026-05-06T07:16:30Z"
+                next_cursor: "aud-22222222-aaaa-bbbb-cccc-dddddddddddd"
+                has_more: true
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+  /api/v1/matching/find-vehicle:
+    post:
+      tags: [Matching]
+      summary: Asignar vehículo + conductor a un horario/fecha (booking-service)
+      description: |
+        booking-service es dueño de los trip_instances; matching asigna vehículo y conductor.
+        La asignación se registra (trip_instances de matching_db) para que llamadas repetidas al
+        mismo horario/fecha devuelvan el mismo vehículo (salvo que se excluya su conductor/vehículo,
+        p. ej. overflow) y para no asignar el mismo vehículo/conductor a salidas a menos de ±2 h.
+        Requiere JWT válido: el token del usuario reenviado por booking-service o un token de servicio (role SERVICE).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [routeId, scheduleId, date]
+              properties:
+                routeId: { type: string, format: uuid }
+                scheduleId: { type: string, format: uuid }
+                date: { type: string, format: date }
+                seats: { type: integer, minimum: 1, default: 1 }
+                excludeDriverIds: { type: array, items: { type: string, format: uuid } }
+                excludeVehicleIds: { type: array, items: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Vehículo asignado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vehicleId: { type: string, format: uuid }
+                  driverId: { type: string, format: uuid }
+                  capacity: { type: integer, description: Asientos vendibles en el viaje }
+                  reservationId: { type: string, format: uuid }
+                  departureTime: { type: string, example: "08:00" }
+                  reused: { type: boolean }
+        "400": { description: VALIDATION_ERROR | INVALID_DATE }
+        "401": { description: Token ausente o inválido }
+        "404": { description: NO_VEHICLES_AVAILABLE | SCHEDULE_NOT_FOUND }
+        "503": { description: LOCK_TIMEOUT }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    AssignDriverRequest:
+      type: object
+      required: [trip_instance_id, route_id, departure_time, required_capacity]
+      properties:
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "ID del trip instance a asignar"
+        route_id:
+          type: string
+          format: uuid
+          description: "ID de la ruta del viaje"
+        departure_time:
+          type: string
+          format: date-time
+          description: "Hora de salida programada"
+        required_capacity:
+          type: integer
+          minimum: 1
+          description: "Capacidad mínima requerida del vehículo (pasajeros)"
+        preferred_vehicle_category_id:
+          type: string
+          description: "ID de la categoría de vehículo preferida (opcional)"
+
+    ReassignRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: "Motivo de la reasignación"
+        exclude_driver_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: "Lista de IDs de conductores a excluir del scoring"
+
+    RejectAssignmentRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: "Motivo del rechazo (TIMEOUT, DRIVER_DECLINED, etc.)"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    AssignDriverResponse:
+      type: object
+      required: [assignment_id, driver_id, vehicle_id, driver_name, vehicle_info, eta_minutes, score_breakdown]
+      properties:
+        assignment_id:
+          type: string
+          format: uuid
+          description: "ID de la asignación creada"
+        driver_id:
+          type: string
+          format: uuid
+          description: "ID del conductor asignado"
+        vehicle_id:
+          type: string
+          format: uuid
+          description: "ID del vehículo asignado"
+        driver_name:
+          type: string
+          description: "Nombre completo del conductor"
+        vehicle_info:
+          type: string
+          description: "Descripción del vehículo (marca, modelo, año, placa)"
+        eta_minutes:
+          type: number
+          format: float
+          description: "Tiempo estimado de llegada en minutos"
+        score_breakdown:
+          $ref: "#/components/schemas/ScoreBreakdown"
+
+    RejectAssignmentResponse:
+      type: object
+      required: [rejected, reassignment_triggered, message]
+      properties:
+        rejected:
+          type: boolean
+          description: "Indica si el rechazo fue procesado"
+        reassignment_triggered:
+          type: boolean
+          description: "Indica si se disparó una reasignación automática"
+        message:
+          type: string
+          description: "Mensaje descriptivo del resultado"
+
+    AuditListResponse:
+      type: object
+      required: [data, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchingAuditEntry"
+        next_cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página (null si no hay más)"
+        has_more:
+          type: boolean
+          description: "Indica si hay más resultados disponibles"
+
+    # ─── Domain Schemas ──────────────────────────────────────────
+    Assignment:
+      type: object
+      description: "Asignación de un conductor/vehículo a un trip instance"
+      required: [id, booking_id, trip_instance_id, sequence_in_trip, assigned_at, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+          description: "Referencia al booking (booking-service)"
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "Referencia al trip instance (booking-service)"
+        vehicle_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Referencia al vehículo (catalog-service)"
+        driver_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "ID del conductor (auth-service)"
+        sequence_in_trip:
+          type: integer
+          minimum: 1
+          description: "Orden secuencial del pasajero en el trip"
+        assigned_at:
+          type: string
+          format: date-time
+          description: "Timestamp de la asignación original"
+        reassigned_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Timestamp de reasignación (si aplica)"
+        reassigned_by:
+          type: string
+          format: uuid
+          nullable: true
+          description: "user_id del admin que reasignó"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AssignmentAttempt:
+      type: object
+      description: "Registro de un intento de asignación (exitoso o fallido)"
+      required: [id, booking_id, outcome, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+          description: "Referencia al booking"
+        trip_instance_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "Referencia al trip instance intentado"
+        outcome:
+          type: string
+          enum: [SUCCESS, CAPACITY_FULL, NO_VEHICLE, LOCK_TIMEOUT, ERROR]
+          description: "Resultado del intento"
+        error_detail:
+          type: string
+          nullable: true
+          description: "Detalle del error (si aplica)"
+        duration_ms:
+          type: integer
+          nullable: true
+          description: "Duración del intento en milisegundos"
+        created_at:
+          type: string
+          format: date-time
+          description: "Timestamp del intento"
+
+    AssignmentDetail:
+      type: object
+      description: "Asignación completa con historial de intentos"
+      required: [id, booking_id, trip_instance_id, sequence_in_trip, assigned_at, created_at, updated_at, attempts]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+        trip_instance_id:
+          type: string
+          format: uuid
+        vehicle_id:
+          type: string
+          format: uuid
+          nullable: true
+        driver_id:
+          type: string
+          format: uuid
+          nullable: true
+        sequence_in_trip:
+          type: integer
+          minimum: 1
+        assigned_at:
+          type: string
+          format: date-time
+        reassigned_at:
+          type: string
+          format: date-time
+          nullable: true
+        reassigned_by:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        attempts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssignmentAttempt"
+          description: "Historial de intentos de asignación"
+
+    MatchingAuditEntry:
+      type: object
+      description: "Entrada del log de auditoría de matching"
+      required: [id, trip_instance_id, driver_id, action, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "Trip instance asociado"
+        driver_id:
+          type: string
+          format: uuid
+          description: "Conductor involucrado"
+        action:
+          type: string
+          enum: [ASSIGNED, REASSIGNED, UNASSIGNED]
+          description: "Tipo de acción auditada"
+        details:
+          type: object
+          additionalProperties: true
+          description: "Datos adicionales de la acción (JSON libre)"
+        created_at:
+          type: string
+          format: date-time
+          description: "Timestamp de la acción"
+
+    ScoreBreakdown:
+      type: object
+      description: "Desglose del puntaje de matching (cada valor entre 0.0 y 1.0)"
+      required: [proximity, rating, rejection_rate, heading]
+      properties:
+        proximity:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: "Puntaje de proximidad geográfica (peso: 40%)"
+        rating:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: "Puntaje basado en calificación del conductor (peso: 30%)"
+        rejection_rate:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: "Puntaje inverso de tasa de rechazo (peso: 20%)"
+        heading:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: "Puntaje de coincidencia de rumbo/dirección (peso: 10%)"
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: NO_DRIVER_AVAILABLE, ASSIGNMENT_NOT_FOUND)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el consumidor"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/matching/..."
+            errors:
+              - field: trip_instance_id
+                message: "Formato UUID requerido"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/matching/audit"
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación. Se requiere ADMIN o SUPER_ADMIN"
+            instance: "/api/v1/matching/audit"
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/matching/..."

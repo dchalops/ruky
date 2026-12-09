@@ -1,0 +1,168 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model NotificationTemplate {
+  key             String   @id @db.VarChar(100)
+  channelDefaults String[] @map("channel_defaults")
+  titleEs         String   @map("title_es")
+  titleEn         String   @map("title_en")
+  bodyEs          String   @map("body_es")
+  bodyEn          String   @map("body_en")
+  variables       Json?
+  criticality     String   @default("NORMAL") @db.VarChar(20)
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  notifications Notification[]
+
+  @@map("notification_templates")
+}
+
+model Notification {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  channel        String    @db.VarChar(20)
+  templateKey    String?   @map("template_key") @db.VarChar(100)
+  title          String
+  body           String
+  data           Json?
+  readAt         DateTime? @map("read_at")
+  sentAt         DateTime? @map("sent_at")
+  idempotencyKey String?   @unique @map("idempotency_key") @db.VarChar(100)
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  template NotificationTemplate? @relation(fields: [templateKey], references: [key])
+  jobs     NotificationJob[]
+
+  @@index([userId, readAt, createdAt(sort: Desc)])
+  @@index([userId, channel, createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+model UserNotificationPreference {
+  userId   String  @map("user_id") @db.Uuid
+  category String  @db.VarChar(20)
+  channel  String  @db.VarChar(20)
+  enabled  Boolean @default(true)
+
+  @@id([userId, category, channel])
+  @@index([userId])
+  @@map("user_notification_preferences")
+}
+
+model NotificationJob {
+  id             String    @id @default(uuid()) @db.Uuid
+  notificationId String    @map("notification_id") @db.Uuid
+  channel        String    @db.VarChar(20)
+  status         String    @default("PENDING") @db.VarChar(20)
+  attempts       Int       @default(0) @db.SmallInt
+  maxAttempts    Int       @default(3) @map("max_attempts") @db.SmallInt
+  lastError      String?   @map("last_error")
+  scheduledAt    DateTime  @default(now()) @map("scheduled_at")
+  processedAt    DateTime? @map("processed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([status, scheduledAt])
+  @@index([notificationId])
+  @@map("notification_jobs")
+}
+
+/// FCM device-token registry. Push delivery resolves tokens by user id here,
+/// because no domain event carries device tokens.
+model DeviceToken {
+  token      String   @id @db.VarChar(512)
+  userId     String   @map("user_id") @db.Uuid
+  platform   String   @default("ANDROID") @db.VarChar(20)
+  app        String   @default("PASSENGER") @db.VarChar(20)
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+/// Local projection of booking-service events (booking.created & friends) so
+/// trip-level and assignment events can be routed to the right passengers.
+model BookingRecipient {
+  bookingId      String   @id @map("booking_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  tripInstanceId String?  @map("trip_instance_id") @db.Uuid
+  driverId       String?  @map("driver_id") @db.Uuid
+  status         String   @db.VarChar(30)
+  fare           String?  @db.VarChar(20)
+  currency       String?  @db.VarChar(3)
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([tripInstanceId])
+  @@map("booking_recipients")
+}
+
+/// Projection of trip lifecycle (trip.started / trip.completed) per driver.
+model TripState {
+  tripInstanceId String   @id @map("trip_instance_id") @db.Uuid
+  driverId       String?  @map("driver_id") @db.Uuid
+  status         String   @db.VarChar(20)
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([driverId, status])
+  @@map("trip_states")
+}
+
+/// Projection of dispatch-service private-ride requests (passenger + driver).
+model DispatchRecipient {
+  requestId   String   @id @map("request_id") @db.Uuid
+  passengerId String   @map("passenger_id") @db.Uuid
+  driverId    String?  @map("driver_id") @db.Uuid
+  status      String   @db.VarChar(30)
+  fare        String?  @db.VarChar(20)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([driverId, status])
+  @@map("dispatch_recipients")
+}
+
+/// Driver ↔ passenger chat of a trip. conversation = "RIDE:<requestId>"
+/// (private ride) or "BOOKING:<bookingId>" (shared route seat).
+model ChatMessage {
+  id           String    @id @default(uuid()) @db.Uuid
+  conversation String    @db.VarChar(80)
+  senderId     String    @map("sender_id") @db.Uuid
+  /// PASSENGER | DRIVER
+  senderRole   String    @map("sender_role") @db.VarChar(20)
+  body         String    @db.VarChar(500)
+  readAt       DateTime? @map("read_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  @@index([conversation, createdAt])
+  @@map("chat_messages")
+}
+
+/// Announcement sent from the panel (Avisos): one notification per recipient.
+model Broadcast {
+  id            String    @id @default(uuid()) @db.Uuid
+  title         String    @db.VarChar(120)
+  message       String    @db.VarChar(1000)
+  /// USER | ROUTE | ALL_PASSENGERS | ALL_DRIVERS | ALL
+  audience      String    @db.VarChar(30)
+  audienceLabel String?   @map("audience_label") @db.VarChar(200)
+  recipients    Int       @default(0)
+  sent          Int       @default(0)
+  createdBy     String?   @map("created_by") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at")
+  finishedAt    DateTime? @map("finished_at")
+
+  @@index([createdAt])
+  @@map("broadcasts")
+}

@@ -1,0 +1,97 @@
+name: ruky_app
+description: Ruky ride-sharing client app — Quito, Ecuador
+publish_to: 'none'
+version: 1.2.0+3
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # State management
+  flutter_riverpod: ^2.5.0
+  riverpod_annotation: ^2.3.0
+
+  # Routing
+  go_router: ^14.0.0
+
+  # Network
+  dio: ^5.4.0
+  retrofit: ^4.1.0
+  dio_smart_retry: ^6.0.0
+  web_socket_channel: ^3.0.0
+
+  # Storage
+  hive_flutter: ^1.1.0
+  flutter_secure_storage: ^9.0.0
+
+  # Localization
+  intl: ^0.20.0
+
+  # Forms
+  flutter_form_builder: ^10.3.0
+  form_builder_validators: ^11.0.0
+
+  # Maps & Location
+  # OpenStreetMap/CARTO raster tiles: no API token required.
+  flutter_map: ^8.3.2
+  latlong2: ^0.10.1
+  geolocator: ^12.0.0
+  permission_handler: ^11.3.0
+
+  # Firebase
+  firebase_core: ^3.0.0
+  firebase_messaging: ^15.0.0
+
+  # UI
+  cached_network_image: ^3.3.0
+
+  # Connectivity
+  connectivity_plus: ^6.0.0
+
+  # Utils
+  logger: ^2.3.0
+  uuid: ^4.4.0
+  share_plus: ^9.0.0
+  url_launcher: ^6.3.0
+  image_picker: ^1.1.0
+  file_picker: ^8.0.7
+  camera: ^0.12.0+2
+  google_mlkit_face_detection: ^0.14.0
+  video_player: ^2.11.1
+  package_info_plus: ^9.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  very_good_analysis: ^6.0.0
+  build_runner: ^2.4.0
+  riverpod_generator: ^2.4.0
+  retrofit_generator: ^8.1.0
+  mocktail: ^1.0.0
+  http_mock_adapter: ^0.6.1
+
+flutter:
+  uses-material-design: true
+  generate: true
+  assets:
+    - assets/images/
+    - assets/animations/
+
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700

@@ -1,0 +1,1959 @@
+{
+	"info": {
+		"_postman_id": "ruky-platform-collection-2026",
+		"name": "Ruky Platform - API Collection",
+		"description": "Complete API collection for the Ruky urban transport platform (Quito, Ecuador). Covers all 11 backend microservices using direct service ports.\n\nVariables:\n- base_url: http://localhost\n- auth_token: JWT Bearer token (set after login)\n- admin_token: JWT Bearer token for admin endpoints\n- user_id: Current user ID\n- driver_id: Current driver ID\n- booking_id: Current booking ID\n- dispatch_id: Current dispatch ID",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"variable": [
+		{
+			"key": "base_url",
+			"value": "http://localhost",
+			"type": "string"
+		},
+		{
+			"key": "auth_token",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "admin_token",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "refresh_token",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "user_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "driver_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "booking_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "route_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "schedule_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "vehicle_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "dispatch_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "payment_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "rating_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "notification_id",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "matching_booking_id",
+			"value": "",
+			"type": "string"
+		}
+	],
+	"item": [
+		{
+			"name": "01 - Auth Service (3001)",
+			"description": "Authentication and user management service (NestJS, port 3001).\nHandles registration, login, OTP verification, token refresh, profile management, and admin user operations.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Register Client (Passenger)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('user_id', body.data.id);",
+									"    }",
+									"    if (body.data && body.data.accessToken) {",
+									"        pm.collectionVariables.set('auth_token', body.data.accessToken);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"email\": \"maria.lopez@example.com\",\n    \"password\": \"SecurePass123!\",\n    \"firstName\": \"Maria\",\n    \"lastName\": \"Lopez\",\n    \"phone\": \"+593987654321\",\n    \"city\": \"Quito\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/register/client",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "register", "client"]
+						}
+					}
+				},
+				{
+					"name": "Register Driver",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('driver_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"email\": \"carlos.mendoza@example.com\",\n    \"password\": \"DriverPass456!\",\n    \"firstName\": \"Carlos\",\n    \"lastName\": \"Mendoza\",\n    \"phone\": \"+593991234567\",\n    \"city\": \"Quito\",\n    \"licenseNumber\": \"EC-PIC-2024-001234\",\n    \"vehiclePlate\": \"PBB-1234\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/register/driver",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "register", "driver"]
+						}
+					}
+				},
+				{
+					"name": "Login",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.accessToken) {",
+									"        pm.collectionVariables.set('auth_token', body.data.accessToken);",
+									"    }",
+									"    if (body.data && body.data.refreshToken) {",
+									"        pm.collectionVariables.set('refresh_token', body.data.refreshToken);",
+									"    }",
+									"    if (body.data && body.data.user && body.data.user.id) {",
+									"        pm.collectionVariables.set('user_id', body.data.user.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"email\": \"maria.lopez@example.com\",\n    \"password\": \"SecurePass123!\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/login",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "login"]
+						}
+					}
+				},
+				{
+					"name": "Verify OTP",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"phone\": \"+593987654321\",\n    \"otp\": \"123456\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/verify-otp",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "verify-otp"]
+						}
+					}
+				},
+				{
+					"name": "Refresh Token",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.accessToken) {",
+									"        pm.collectionVariables.set('auth_token', body.data.accessToken);",
+									"    }",
+									"    if (body.data && body.data.refreshToken) {",
+									"        pm.collectionVariables.set('refresh_token', body.data.refreshToken);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"refreshToken\": \"{{refresh_token}}\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/refresh",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "refresh"]
+						}
+					}
+				},
+				{
+					"name": "Get Profile",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/profile",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "profile"]
+						}
+					}
+				},
+				{
+					"name": "Update Profile",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"firstName\": \"Maria Elena\",\n    \"lastName\": \"Lopez Gutierrez\",\n    \"phone\": \"+593987654321\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/profile",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "profile"]
+						}
+					}
+				},
+				{
+					"name": "Logout",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/auth/logout",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "auth", "logout"]
+						}
+					}
+				},
+				{
+					"name": "Admin - List Users",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/admin/users?page=1&limit=20&role=CLIENT&status=ACTIVE",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "admin", "users"],
+							"query": [
+								{
+									"key": "page",
+									"value": "1"
+								},
+								{
+									"key": "limit",
+									"value": "20"
+								},
+								{
+									"key": "role",
+									"value": "CLIENT",
+									"description": "Options: CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT"
+								},
+								{
+									"key": "status",
+									"value": "ACTIVE",
+									"description": "Options: ACTIVE, SUSPENDED, PENDING"
+								},
+								{
+									"key": "search",
+									"value": "",
+									"disabled": true,
+									"description": "Search by name or email"
+								}
+							]
+						}
+					}
+				},
+				{
+					"name": "Admin - Get User by ID",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/admin/users/{{user_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "admin", "users", "{{user_id}}"]
+						}
+					}
+				},
+				{
+					"name": "Admin - Suspend/Activate User",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"status\": \"SUSPENDED\",\n    \"reason\": \"Multiples quejas de pasajeros por conduccion insegura\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/admin/users/{{driver_id}}/status",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "admin", "users", "{{driver_id}}", "status"]
+						},
+						"description": "SUPER_ADMIN only. Suspends or activates a user. For drivers, this revokes all tokens and sets a Redis flag for immediate session invalidation."
+					}
+				},
+				{
+					"name": "Admin - Create Admin User",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"email\": \"soporte.nuevo@ruky.ec\",\n    \"password\": \"AdminPass789!\",\n    \"firstName\": \"Ana\",\n    \"lastName\": \"Paredes\",\n    \"role\": \"SUPPORT\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/admin/users/admin",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "admin", "users", "admin"]
+						},
+						"description": "SUPER_ADMIN only. Creates a new admin/support user."
+					}
+				},
+				{
+					"name": "Admin - Change User Role",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"role\": \"ADMIN\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3001/api/v1/admin/users/{{user_id}}/role",
+							"host": ["{{base_url}}"],
+							"port": "3001",
+							"path": ["api", "v1", "admin", "users", "{{user_id}}", "role"]
+						},
+						"description": "SUPER_ADMIN only. Changes user role (ADMIN, SUPPORT, etc.)."
+					}
+				}
+			]
+		},
+		{
+			"name": "02 - Catalog Service (3003)",
+			"description": "Route, schedule, and vehicle catalog management (NestJS, port 3003).\nManages shared transport routes, their schedules, and registered vehicles.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "List Routes",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/routes",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "routes"]
+						}
+					}
+				},
+				{
+					"name": "Create Route",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('route_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"name\": \"Ruta Norte - Centro Historico\",\n    \"description\": \"Ruta desde Carcelen hasta el Centro Historico de Quito por la Av. America\",\n    \"origin\": {\n        \"name\": \"Terminal Carcelen\",\n        \"latitude\": -0.0988,\n        \"longitude\": -78.4874\n    },\n    \"destination\": {\n        \"name\": \"Plaza Grande - Centro Historico\",\n        \"latitude\": -0.2201,\n        \"longitude\": -78.5123\n    },\n    \"stops\": [\n        {\n            \"name\": \"Estacion Ofelia\",\n            \"latitude\": -0.1144,\n            \"longitude\": -78.4889,\n            \"order\": 1\n        },\n        {\n            \"name\": \"La Y\",\n            \"latitude\": -0.1285,\n            \"longitude\": -78.4912,\n            \"order\": 2\n        },\n        {\n            \"name\": \"Parque El Ejido\",\n            \"latitude\": -0.2058,\n            \"longitude\": -78.4986,\n            \"order\": 3\n        },\n        {\n            \"name\": \"La Alameda\",\n            \"latitude\": -0.2123,\n            \"longitude\": -78.5045,\n            \"order\": 4\n        }\n    ],\n    \"estimatedDurationMinutes\": 45,\n    \"distanceKm\": 15.2,\n    \"status\": \"ACTIVE\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/routes",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "routes"]
+						}
+					}
+				},
+				{
+					"name": "Get Route by ID",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/routes/{{route_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "routes", "{{route_id}}"]
+						}
+					}
+				},
+				{
+					"name": "Update Route",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"name\": \"Ruta Norte - Centro Historico (Actualizada)\",\n    \"description\": \"Ruta desde Carcelen hasta el Centro Historico de Quito, via Av. America y Av. 10 de Agosto\",\n    \"estimatedDurationMinutes\": 50,\n    \"distanceKm\": 16.0,\n    \"status\": \"ACTIVE\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/routes/{{route_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "routes", "{{route_id}}"]
+						}
+					}
+				},
+				{
+					"name": "Delete Route",
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/routes/{{route_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "routes", "{{route_id}}"]
+						}
+					}
+				},
+				{
+					"name": "List Schedules",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/schedules",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "schedules"]
+						}
+					}
+				},
+				{
+					"name": "Create Schedule",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('schedule_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"routeId\": \"{{route_id}}\",\n    \"departureTime\": \"06:30\",\n    \"arrivalTime\": \"07:15\",\n    \"daysOfWeek\": [\"MON\", \"TUE\", \"WED\", \"THU\", \"FRI\"],\n    \"vehicleId\": \"{{vehicle_id}}\",\n    \"driverId\": \"{{driver_id}}\",\n    \"maxPassengers\": 8,\n    \"priceUsd\": 0.75,\n    \"status\": \"ACTIVE\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/schedules",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "schedules"]
+						}
+					}
+				},
+				{
+					"name": "List Vehicles",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/vehicles",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "vehicles"]
+						}
+					}
+				},
+				{
+					"name": "Create Vehicle",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('vehicle_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"plate\": \"PBB-4567\",\n    \"brand\": \"Kia\",\n    \"model\": \"Rio\",\n    \"year\": 2022,\n    \"color\": \"Blanco\",\n    \"capacity\": 4,\n    \"type\": \"SEDAN\",\n    \"driverId\": \"{{driver_id}}\",\n    \"status\": \"ACTIVE\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3003/api/v1/vehicles",
+							"host": ["{{base_url}}"],
+							"port": "3003",
+							"path": ["api", "v1", "vehicles"]
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "03 - Booking Service (3004)",
+			"description": "Booking management for shared rides (Go/Fiber, port 3004).\nCreates, retrieves, lists, and cancels bookings for shared route trips.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3004/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3004",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Create Booking",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('booking_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"userId\": \"{{user_id}}\",\n    \"routeId\": \"{{route_id}}\",\n    \"scheduleId\": \"{{schedule_id}}\",\n    \"pickupStop\": {\n        \"name\": \"Estacion Ofelia\",\n        \"latitude\": -0.1144,\n        \"longitude\": -78.4889\n    },\n    \"dropoffStop\": {\n        \"name\": \"Parque El Ejido\",\n        \"latitude\": -0.2058,\n        \"longitude\": -78.4986\n    },\n    \"passengers\": 1,\n    \"date\": \"2026-05-15\",\n    \"paymentMethod\": \"CASH\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3004/api/v1/bookings",
+							"host": ["{{base_url}}"],
+							"port": "3004",
+							"path": ["api", "v1", "bookings"]
+						}
+					}
+				},
+				{
+					"name": "Get Booking by ID",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3004/api/v1/bookings/{{booking_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3004",
+							"path": ["api", "v1", "bookings", "{{booking_id}}"]
+						}
+					}
+				},
+				{
+					"name": "List Bookings",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3004/api/v1/bookings?userId={{user_id}}&status=CONFIRMED",
+							"host": ["{{base_url}}"],
+							"port": "3004",
+							"path": ["api", "v1", "bookings"],
+							"query": [
+								{
+									"key": "userId",
+									"value": "{{user_id}}"
+								},
+								{
+									"key": "status",
+									"value": "CONFIRMED",
+									"description": "Options: PENDING, CONFIRMED, IN_PROGRESS, COMPLETED, CANCELLED"
+								}
+							]
+						}
+					}
+				},
+				{
+					"name": "Cancel Booking",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"reason\": \"Cambio de planes, ya no necesito el viaje\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3004/api/v1/bookings/{{booking_id}}/cancel",
+							"host": ["{{base_url}}"],
+							"port": "3004",
+							"path": ["api", "v1", "bookings", "{{booking_id}}", "cancel"]
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "04 - Matching Service (3005)",
+			"description": "Matches bookings with available drivers/vehicles (Go/Fiber, port 3005).\nFinds the best available match for a given booking based on proximity, schedule, and availability.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3005/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3005",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Find Match for Booking",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"bookingId\": \"{{booking_id}}\",\n    \"pickup\": {\n        \"latitude\": -0.1144,\n        \"longitude\": -78.4889\n    },\n    \"dropoff\": {\n        \"latitude\": -0.2058,\n        \"longitude\": -78.4986\n    },\n    \"passengers\": 1,\n    \"preferredTime\": \"2026-05-15T07:00:00-05:00\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3005/api/v1/matching/find",
+							"host": ["{{base_url}}"],
+							"port": "3005",
+							"path": ["api", "v1", "matching", "find"]
+						}
+					}
+				},
+				{
+					"name": "Get Match Status",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3005/api/v1/matching/{{booking_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3005",
+							"path": ["api", "v1", "matching", "{{booking_id}}"]
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "05 - Pricing Service (3006)",
+			"description": "Dynamic pricing and fare calculation (Go/Fiber, port 3006).\nCalculates shared route fares, private ride quotes, and surge pricing zones for Quito.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3006/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3006",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Get Price Quote (Shared Route)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"routeId\": \"{{route_id}}\",\n    \"pickupStop\": {\n        \"latitude\": -0.1144,\n        \"longitude\": -78.4889\n    },\n    \"dropoffStop\": {\n        \"latitude\": -0.2058,\n        \"longitude\": -78.4986\n    },\n    \"passengers\": 2,\n    \"scheduledTime\": \"2026-05-15T07:00:00-05:00\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3006/api/v1/pricing/quote",
+							"host": ["{{base_url}}"],
+							"port": "3006",
+							"path": ["api", "v1", "pricing", "quote"]
+						},
+						"description": "Calculates the fare for a shared route trip. Price in USD."
+					}
+				},
+				{
+					"name": "Get Private Ride Quote",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"origin\": {\n        \"latitude\": -0.1800,\n        \"longitude\": -78.4834,\n        \"address\": \"Av. Naciones Unidas y Amazonas, Quito\"\n    },\n    \"destination\": {\n        \"latitude\": -0.1104,\n        \"longitude\": -78.4874,\n        \"address\": \"Aeropuerto Mariscal Sucre (area norte)\"\n    },\n    \"passengers\": 1,\n    \"vehicleType\": \"SEDAN\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3006/api/v1/pricing/private-quote",
+							"host": ["{{base_url}}"],
+							"port": "3006",
+							"path": ["api", "v1", "pricing", "private-quote"]
+						},
+						"description": "Calculates fare for a private on-demand ride. Includes surge multiplier if applicable. Price in USD."
+					}
+				},
+				{
+					"name": "Get Current Surge Info",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3006/api/v1/pricing/surge",
+							"host": ["{{base_url}}"],
+							"port": "3006",
+							"path": ["api", "v1", "pricing", "surge"]
+						},
+						"description": "Returns current surge pricing zones and their multipliers for Quito."
+					}
+				}
+			]
+		},
+		{
+			"name": "06 - Location Service (3007)",
+			"description": "Real-time driver location tracking (Go/Fiber, port 3007, TimescaleDB).\nStores and queries driver GPS positions with time-series optimizations for proximity searches.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3007/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3007",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Update Driver Location",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"driverId\": \"{{driver_id}}\",\n    \"latitude\": -0.1800,\n    \"longitude\": -78.4834,\n    \"heading\": 180.5,\n    \"speed\": 35.2,\n    \"accuracy\": 10.0,\n    \"timestamp\": \"2026-05-12T08:30:00-05:00\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3007/api/v1/locations",
+							"host": ["{{base_url}}"],
+							"port": "3007",
+							"path": ["api", "v1", "locations"]
+						},
+						"description": "Sends a GPS update from a driver device. Coordinates are for Av. Naciones Unidas area, Quito."
+					}
+				},
+				{
+					"name": "Find Nearby Drivers",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3007/api/v1/locations/nearby?lat=-0.1800&lng=-78.4834&radius=2000",
+							"host": ["{{base_url}}"],
+							"port": "3007",
+							"path": ["api", "v1", "locations", "nearby"],
+							"query": [
+								{
+									"key": "lat",
+									"value": "-0.1800",
+									"description": "Latitude (Quito: -0.18)"
+								},
+								{
+									"key": "lng",
+									"value": "-78.4834",
+									"description": "Longitude (Quito: -78.48)"
+								},
+								{
+									"key": "radius",
+									"value": "2000",
+									"description": "Search radius in meters"
+								}
+							]
+						},
+						"description": "Finds all active drivers within the given radius of the specified coordinates. Default point: Av. Naciones Unidas, Quito."
+					}
+				},
+				{
+					"name": "Get Driver Location",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3007/api/v1/locations/{{driver_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3007",
+							"path": ["api", "v1", "locations", "{{driver_id}}"]
+						},
+						"description": "Gets the last known location for a specific driver."
+					}
+				}
+			]
+		},
+		{
+			"name": "07 - Dispatch Service (3008)",
+			"description": "Private ride dispatching (Go/Fiber, port 3008).\nHandles on-demand private ride requests, driver assignment, acceptance/rejection, and ride completion.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Request Private Ride",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('dispatch_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"passengerId\": \"{{user_id}}\",\n    \"origin\": {\n        \"latitude\": -0.1800,\n        \"longitude\": -78.4834,\n        \"address\": \"Quicentro Shopping, Av. Naciones Unidas, Quito\"\n    },\n    \"destination\": {\n        \"latitude\": -0.2295,\n        \"longitude\": -78.5243,\n        \"address\": \"La Ronda, Centro Historico, Quito\"\n    },\n    \"passengers\": 2,\n    \"vehicleType\": \"SEDAN\",\n    \"paymentMethod\": \"CASH\",\n    \"notes\": \"Estoy en la entrada principal del Quicentro\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/dispatch/request",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "dispatch", "request"]
+						},
+						"description": "Request a private on-demand ride from Quicentro Shopping to La Ronda in Centro Historico."
+					}
+				},
+				{
+					"name": "Get Dispatch Status",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/dispatch/{{dispatch_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "dispatch", "{{dispatch_id}}"]
+						}
+					}
+				},
+				{
+					"name": "Driver Accept Ride",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"driverId\": \"{{driver_id}}\",\n    \"estimatedArrivalMinutes\": 8\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/dispatch/{{dispatch_id}}/accept",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "dispatch", "{{dispatch_id}}", "accept"]
+						},
+						"description": "Driver accepts the dispatched private ride request."
+					}
+				},
+				{
+					"name": "Driver Reject Ride",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"driverId\": \"{{driver_id}}\",\n    \"reason\": \"Estoy demasiado lejos del punto de recogida\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/dispatch/{{dispatch_id}}/reject",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "dispatch", "{{dispatch_id}}", "reject"]
+						},
+						"description": "Driver rejects the dispatched private ride request."
+					}
+				},
+				{
+					"name": "Complete Ride",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"driverId\": \"{{driver_id}}\",\n    \"finalLocation\": {\n        \"latitude\": -0.2295,\n        \"longitude\": -78.5243\n    },\n    \"distanceKm\": 7.8,\n    \"durationMinutes\": 22\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3008/api/v1/dispatch/{{dispatch_id}}/complete",
+							"host": ["{{base_url}}"],
+							"port": "3008",
+							"path": ["api", "v1", "dispatch", "{{dispatch_id}}", "complete"]
+						},
+						"description": "Mark the private ride as completed after reaching the destination."
+					}
+				}
+			]
+		},
+		{
+			"name": "08 - Payment Service (3009)",
+			"description": "Payment processing and management (NestJS, port 3009).\nHandles charges, refunds, and payment history via Stripe integration. Currency: USD.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3009/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3009",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Create Charge",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('payment_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"userId\": \"{{user_id}}\",\n    \"bookingId\": \"{{booking_id}}\",\n    \"amount\": 3.50,\n    \"currency\": \"USD\",\n    \"paymentMethod\": \"CARD\",\n    \"description\": \"Viaje compartido Ruta Norte - Ofelia a El Ejido\",\n    \"metadata\": {\n        \"routeName\": \"Ruta Norte - Centro Historico\",\n        \"passengers\": 1\n    }\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3009/api/v1/payments/charge",
+							"host": ["{{base_url}}"],
+							"port": "3009",
+							"path": ["api", "v1", "payments", "charge"]
+						}
+					}
+				},
+				{
+					"name": "Get Payment by ID",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3009/api/v1/payments/{{payment_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3009",
+							"path": ["api", "v1", "payments", "{{payment_id}}"]
+						}
+					}
+				},
+				{
+					"name": "List Payments",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3009/api/v1/payments?userId={{user_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3009",
+							"path": ["api", "v1", "payments"],
+							"query": [
+								{
+									"key": "userId",
+									"value": "{{user_id}}"
+								}
+							]
+						}
+					}
+				},
+				{
+					"name": "Refund Payment",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"paymentId\": \"{{payment_id}}\",\n    \"amount\": 3.50,\n    \"reason\": \"Viaje cancelado por el conductor - reembolso completo\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3009/api/v1/payments/refund",
+							"host": ["{{base_url}}"],
+							"port": "3009",
+							"path": ["api", "v1", "payments", "refund"]
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "09 - Rating Service (3010)",
+			"description": "Rating and review system (NestJS, port 3010).\nPassengers rate drivers after trips and vice versa. Supports per-booking and per-user rating queries.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3010/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3010",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Create Rating",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('rating_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"bookingId\": \"{{booking_id}}\",\n    \"fromUserId\": \"{{user_id}}\",\n    \"toUserId\": \"{{driver_id}}\",\n    \"rating\": 5,\n    \"comment\": \"Excelente conductor, muy puntual y amable. El vehiculo estaba limpio y comodo.\",\n    \"tags\": [\"PUNCTUAL\", \"CLEAN_VEHICLE\", \"FRIENDLY\"]\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3010/api/v1/ratings",
+							"host": ["{{base_url}}"],
+							"port": "3010",
+							"path": ["api", "v1", "ratings"]
+						}
+					}
+				},
+				{
+					"name": "Get Rating by ID",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3010/api/v1/ratings/{{rating_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3010",
+							"path": ["api", "v1", "ratings", "{{rating_id}}"]
+						}
+					}
+				},
+				{
+					"name": "Get User Ratings",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3010/api/v1/ratings/user/{{driver_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3010",
+							"path": ["api", "v1", "ratings", "user", "{{driver_id}}"]
+						},
+						"description": "Get all ratings for a specific user (driver or passenger)."
+					}
+				},
+				{
+					"name": "Get Booking Ratings",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3010/api/v1/ratings/booking/{{booking_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3010",
+							"path": ["api", "v1", "ratings", "booking", "{{booking_id}}"]
+						},
+						"description": "Get all ratings associated with a specific booking."
+					}
+				}
+			]
+		},
+		{
+			"name": "10 - Notification Service (3011)",
+			"description": "Notification management (NestJS, port 3011).\nSends push (FCM), SMS (Twilio), and email (SendGrid) notifications. Manages notification inbox and read status.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3011/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3011",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Send Notification",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.id) {",
+									"        pm.collectionVariables.set('notification_id', body.data.id);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"userId\": \"{{user_id}}\",\n    \"type\": \"PUSH\",\n    \"title\": \"Tu viaje esta en camino\",\n    \"body\": \"El conductor Carlos esta a 5 minutos de la Estacion Ofelia. Prepara tu equipaje.\",\n    \"data\": {\n        \"bookingId\": \"{{booking_id}}\",\n        \"action\": \"TRIP_APPROACHING\",\n        \"driverName\": \"Carlos Mendoza\",\n        \"etaMinutes\": 5\n    },\n    \"channels\": [\"PUSH\", \"SMS\"]\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3011/api/v1/notifications/send",
+							"host": ["{{base_url}}"],
+							"port": "3011",
+							"path": ["api", "v1", "notifications", "send"]
+						}
+					}
+				},
+				{
+					"name": "List Notifications",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3011/api/v1/notifications?userId={{user_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3011",
+							"path": ["api", "v1", "notifications"],
+							"query": [
+								{
+									"key": "userId",
+									"value": "{{user_id}}"
+								}
+							]
+						}
+					}
+				},
+				{
+					"name": "Mark Notification as Read",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3011/api/v1/notifications/{{notification_id}}/read",
+							"host": ["{{base_url}}"],
+							"port": "3011",
+							"path": ["api", "v1", "notifications", "{{notification_id}}", "read"]
+						}
+					}
+				}
+			]
+		},
+		{
+			"name": "11 - Admin BFF (3012)",
+			"description": "Backend-for-Frontend proxy for the admin web panel (NestJS, port 3012).\nProxies requests to backend services with JWT forwarding. Uses Redis for caching.",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}:3012/api/v1/health",
+							"host": ["{{base_url}}"],
+							"port": "3012",
+							"path": ["api", "v1", "health"]
+						}
+					}
+				},
+				{
+					"name": "Dashboard Stats",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3012/api/v1/admin/dashboard",
+							"host": ["{{base_url}}"],
+							"port": "3012",
+							"path": ["api", "v1", "admin", "dashboard"]
+						},
+						"description": "Returns aggregated dashboard statistics: active drivers, total bookings, revenue, etc."
+					}
+				},
+				{
+					"name": "List Users (Proxy)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3012/api/v1/admin/users?page=1&limit=20",
+							"host": ["{{base_url}}"],
+							"port": "3012",
+							"path": ["api", "v1", "admin", "users"],
+							"query": [
+								{
+									"key": "page",
+									"value": "1"
+								},
+								{
+									"key": "limit",
+									"value": "20"
+								},
+								{
+									"key": "role",
+									"value": "DRIVER",
+									"disabled": true
+								},
+								{
+									"key": "status",
+									"value": "ACTIVE",
+									"disabled": true
+								},
+								{
+									"key": "search",
+									"value": "",
+									"disabled": true
+								}
+							]
+						},
+						"description": "Proxies to auth-service. Lists users with pagination and optional filters."
+					}
+				},
+				{
+					"name": "Get User Detail (Proxy)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:3012/api/v1/admin/users/{{user_id}}",
+							"host": ["{{base_url}}"],
+							"port": "3012",
+							"path": ["api", "v1", "admin", "users", "{{user_id}}"]
+						},
+						"description": "Proxies to auth-service. Returns full user detail."
+					}
+				},
+				{
+					"name": "Update User Status (Proxy)",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"status\": \"SUSPENDED\",\n    \"reason\": \"Documentos vencidos - licencia de conducir caducada\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:3012/api/v1/admin/users/{{driver_id}}/status",
+							"host": ["{{base_url}}"],
+							"port": "3012",
+							"path": ["api", "v1", "admin", "users", "{{driver_id}}", "status"]
+						},
+						"description": "Proxies to auth-service. Suspend or activate a user. SUPER_ADMIN only."
+					}
+				}
+			]
+		},
+		{
+			"name": "12 - Kong API Gateway (8000)",
+			"description": "Kong API Gateway (port 8000).\nAll microservices are accessible through Kong at /api/v1/*. These requests test the gateway routing.",
+			"item": [
+				{
+					"name": "Gateway - Auth Login",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const body = pm.response.json();",
+									"    if (body.data && body.data.accessToken) {",
+									"        pm.collectionVariables.set('auth_token', body.data.accessToken);",
+									"    }",
+									"    if (body.data && body.data.refreshToken) {",
+									"        pm.collectionVariables.set('refresh_token', body.data.refreshToken);",
+									"    }",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"email\": \"maria.lopez@example.com\",\n    \"password\": \"SecurePass123!\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/auth/login",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "auth", "login"]
+						},
+						"description": "Login through Kong gateway. Verifies that gateway routing to auth-service works."
+					}
+				},
+				{
+					"name": "Gateway - List Routes",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/routes",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "routes"]
+						},
+						"description": "List routes through Kong gateway. Verifies routing to catalog-service."
+					}
+				},
+				{
+					"name": "Gateway - Create Booking",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"userId\": \"{{user_id}}\",\n    \"routeId\": \"{{route_id}}\",\n    \"scheduleId\": \"{{schedule_id}}\",\n    \"pickupStop\": {\n        \"name\": \"La Y\",\n        \"latitude\": -0.1285,\n        \"longitude\": -78.4912\n    },\n    \"dropoffStop\": {\n        \"name\": \"La Alameda\",\n        \"latitude\": -0.2123,\n        \"longitude\": -78.5045\n    },\n    \"passengers\": 1,\n    \"date\": \"2026-05-16\",\n    \"paymentMethod\": \"CASH\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/bookings",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "bookings"]
+						},
+						"description": "Create booking through Kong gateway. Verifies routing to booking-service."
+					}
+				},
+				{
+					"name": "Gateway - Price Quote",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"origin\": {\n        \"latitude\": -0.1800,\n        \"longitude\": -78.4834,\n        \"address\": \"Carolina Park, Quito\"\n    },\n    \"destination\": {\n        \"latitude\": -0.2295,\n        \"longitude\": -78.5243,\n        \"address\": \"Plaza de San Francisco, Centro Historico\"\n    },\n    \"passengers\": 1,\n    \"vehicleType\": \"SEDAN\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/pricing/private-quote",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "pricing", "private-quote"]
+						},
+						"description": "Get private ride quote through Kong gateway. Verifies routing to pricing-service."
+					}
+				},
+				{
+					"name": "Gateway - Nearby Drivers",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{auth_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/locations/nearby?lat=-0.1800&lng=-78.4834&radius=3000",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "locations", "nearby"],
+							"query": [
+								{
+									"key": "lat",
+									"value": "-0.1800"
+								},
+								{
+									"key": "lng",
+									"value": "-78.4834"
+								},
+								{
+									"key": "radius",
+									"value": "3000"
+								}
+							]
+						},
+						"description": "Find nearby drivers through Kong gateway. Verifies routing to location-service."
+					}
+				},
+				{
+					"name": "Gateway - Admin Dashboard",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{admin_token}}"
+							}
+						],
+						"url": {
+							"raw": "{{base_url}}:8000/api/v1/admin/dashboard",
+							"host": ["{{base_url}}"],
+							"port": "8000",
+							"path": ["api", "v1", "admin", "dashboard"]
+						},
+						"description": "Admin dashboard through Kong gateway. Verifies routing to admin-bff."
+					}
+				}
+			]
+		}
+	]
+}

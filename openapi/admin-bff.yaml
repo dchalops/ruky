@@ -1,0 +1,2364 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Admin BFF API
+  version: 1.0.0
+  description: |
+    Backend-For-Frontend para el panel de administración web (React).
+    Agrega datos de múltiples microservicios en respuestas consolidadas.
+    Todos los endpoints requieren roles ADMIN, SUPER_ADMIN, o SUPPORT.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3012
+    description: Desarrollo local
+  - url: https://admin-api.ruky.ec
+    description: Producción
+
+tags:
+  - name: Dashboard
+    description: KPIs y datos operativos en tiempo real
+  - name: Users
+    description: Gestión de usuarios (clientes, conductores, staff)
+  - name: Trips
+    description: Consulta de viajes y reservas
+  - name: Finance
+    description: Resumen financiero, transacciones y pagos
+  - name: Support
+    description: Reportes de usuarios y resolución de incidencias
+  - name: Audit
+    description: Log de auditoría de acciones administrativas
+  - name: Reports
+    description: Reportes analíticos y de rendimiento
+  - name: Drivers
+    description: Suscripción mensual y bloqueo de acceso de conductores
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Dashboard ──────────────────────────────────────────────
+  /api/v1/admin/dashboard/stats:
+    get:
+      operationId: getDashboardStats
+      tags: [Dashboard]
+      summary: Obtener KPIs de la plataforma
+      description: |
+        Retorna métricas clave de hoy, semana y mes con comparaciones porcentuales.
+        Agrega datos de booking-service, payment-service, rating-service y user-service.
+      responses:
+        "200":
+          description: KPIs de la plataforma
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardStats"
+              example:
+                today:
+                  total_trips: 342
+                  active_drivers: 87
+                  active_clients: 1204
+                  revenue: 4520.50
+                  avg_rating: 4.7
+                week:
+                  total_trips: 2180
+                  active_drivers: 145
+                  active_clients: 3890
+                  revenue: 28750.00
+                  avg_rating: 4.65
+                month:
+                  total_trips: 9540
+                  active_drivers: 210
+                  active_clients: 8200
+                  revenue: 125400.00
+                  avg_rating: 4.68
+                comparisons:
+                  trips_vs_last_week_pct: 12.5
+                  revenue_vs_last_month_pct: 8.3
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/dashboard/realtime:
+    get:
+      operationId: getDashboardRealtime
+      tags: [Dashboard]
+      summary: Obtener datos operativos en tiempo real
+      description: |
+        Retorna estado actual de viajes activos, conductores en línea y alertas del sistema.
+        Datos obtenidos de booking-service y dispatch-service.
+      responses:
+        "200":
+          description: Datos operativos en tiempo real
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RealtimeData"
+              example:
+                active_trips: 34
+                searching_dispatches: 8
+                online_drivers: 92
+                trips_by_status:
+                  scheduled: 15
+                  in_progress: 34
+                  completed_today: 293
+                alerts:
+                  - type: "HIGH_DEMAND"
+                    message: "Zona norte con alta demanda y pocos conductores"
+                    severity: "warning"
+                    created_at: "2026-05-06T14:30:00Z"
+                  - type: "SERVICE_DEGRADED"
+                    message: "Payment service con latencia elevada"
+                    severity: "critical"
+                    created_at: "2026-05-06T14:25:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Users ──────────────────────────────────────────────────
+  /api/v1/admin/users:
+    get:
+      operationId: listUsers
+      tags: [Users]
+      summary: Listar y buscar usuarios
+      description: |
+        Lista usuarios con filtros opcionales. Fusiona datos de auth-service y user-service.
+        Paginación por cursor.
+      parameters:
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+          description: "Filtrar por rol"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+          description: "Filtrar por estado"
+        - name: search
+          in: query
+          schema:
+            type: string
+          description: "Buscar por teléfono, email o nombre"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha de registro desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha de registro hasta (YYYY-MM-DD)"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de usuarios
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedUserList"
+              example:
+                data:
+                  - id: "550e8400-e29b-41d4-a716-446655440000"
+                    phone: "+593991234567"
+                    email: "maria.garcia@example.com"
+                    first_name: "María"
+                    last_name: "García"
+                    role: "CLIENT"
+                    status: "ACTIVE"
+                    avatar_url: "https://cdn.ruky.ec/avatars/550e8400.jpg"
+                    created_at: "2026-05-01T10:30:00Z"
+                next_cursor: "eyJpZCI6IjU1MGU4NDAwLi4uIiwiY3JlYXRlZF9hdCI6IjIwMjYtMDUtMDEifQ=="
+                has_more: true
+                total_count: 8432
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/users/{id}:
+    get:
+      operationId: getUserDetail
+      tags: [Users]
+      summary: Obtener detalle completo de un usuario
+      description: |
+        Agrega datos de múltiples servicios: auth profile + perfil extendido +
+        documentos (si es conductor) + estado KYC + reservas recientes +
+        resumen de calificación + historial de pagos.
+        Errores de negocio: USER_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del usuario"
+      responses:
+        "200":
+          description: Detalle completo del usuario
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserDetail"
+              example:
+                id: "550e8400-e29b-41d4-a716-446655440000"
+                phone: "+593991234567"
+                email: "maria.garcia@example.com"
+                first_name: "María"
+                last_name: "García"
+                role: "CLIENT"
+                status: "ACTIVE"
+                avatar_url: "https://cdn.ruky.ec/avatars/550e8400.jpg"
+                language: "es"
+                created_at: "2026-05-01T10:30:00Z"
+                updated_at: "2026-05-06T14:00:00Z"
+                extended_profile:
+                  cedula: "1710001234"
+                  city: "Quito"
+                  emergency_contact_phone: "+593998765432"
+                documents: null
+                kyc_status: null
+                recent_bookings:
+                  - booking_id: "b001"
+                    route_name: "Quito — Ambato"
+                    date: "2026-05-05"
+                    status: "COMPLETED"
+                    amount: 12.50
+                rating_summary:
+                  avg_rating: 4.8
+                  total_ratings: 23
+                payment_history:
+                  total_spent: 345.00
+                  last_payment_at: "2026-05-05T18:30:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con el ID proporcionado"
+                instance: "/api/v1/admin/users/550e8400-e29b-41d4-a716-446655440000"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/users/{id}/status:
+    patch:
+      operationId: updateUserStatus
+      tags: [Users]
+      summary: Actualizar estado de un usuario
+      description: |
+        Cambia el estado de un usuario (activar, suspender, eliminar).
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Solo un SUPER_ADMIN puede modificar a otro SUPER_ADMIN.
+        Errores de negocio: USER_NOT_FOUND, CANNOT_MODIFY_SUPER_ADMIN.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del usuario"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserStatusRequest"
+            example:
+              status: "SUSPENDED"
+              reason: "Múltiples reportes de comportamiento inadecuado"
+      responses:
+        "200":
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+              example:
+                message: "Estado del usuario actualizado a SUSPENDED"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Permisos insuficientes o intento de modificar SUPER_ADMIN
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                forbidden:
+                  summary: Rol insuficiente
+                  value:
+                    type: FORBIDDEN
+                    title: Acceso denegado
+                    status: 403
+                    detail: "Tu rol no tiene permisos para esta operación"
+                    instance: "/api/v1/admin/users/550e8400.../status"
+                cannot_modify:
+                  summary: No puede modificar SUPER_ADMIN
+                  value:
+                    type: CANNOT_MODIFY_SUPER_ADMIN
+                    title: Operación no permitida
+                    status: 403
+                    detail: "Solo un SUPER_ADMIN puede modificar el estado de otro SUPER_ADMIN"
+                    instance: "/api/v1/admin/users/a0000000.../status"
+        "404":
+          description: Usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con el ID proporcionado"
+                instance: "/api/v1/admin/users/550e8400.../status"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/users/{id}/impersonate:
+    post:
+      operationId: impersonateUser
+      tags: [Users]
+      summary: Generar token temporal para actuar como usuario
+      description: |
+        Genera un token temporal (1 hora) para actuar en nombre del usuario.
+        Solo disponible para SUPER_ADMIN.
+        No se puede suplantar a otro SUPER_ADMIN.
+        La acción queda registrada en el audit trail.
+        Errores de negocio: USER_NOT_FOUND, CANNOT_IMPERSONATE_SUPER_ADMIN.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del usuario a suplantar"
+      responses:
+        "200":
+          description: Token temporal generado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpersonateResponse"
+              example:
+                temp_token: "imp_eyJhbGciOiJSUzI1NiJ9.impersonated..."
+                expires_in: 3600
+                impersonated_user:
+                  id: "550e8400-e29b-41d4-a716-446655440000"
+                  role: "CLIENT"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Permisos insuficientes o intento de suplantar SUPER_ADMIN
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                forbidden:
+                  summary: Rol insuficiente (solo SUPER_ADMIN)
+                  value:
+                    type: FORBIDDEN
+                    title: Acceso denegado
+                    status: 403
+                    detail: "Solo SUPER_ADMIN puede suplantar usuarios"
+                    instance: "/api/v1/admin/users/550e8400.../impersonate"
+                cannot_impersonate:
+                  summary: No puede suplantar SUPER_ADMIN
+                  value:
+                    type: CANNOT_IMPERSONATE_SUPER_ADMIN
+                    title: Operación no permitida
+                    status: 403
+                    detail: "No se puede suplantar a un usuario con rol SUPER_ADMIN"
+                    instance: "/api/v1/admin/users/a0000000.../impersonate"
+        "404":
+          description: Usuario no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: USER_NOT_FOUND
+                title: Usuario no encontrado
+                status: 404
+                detail: "No existe un usuario con el ID proporcionado"
+                instance: "/api/v1/admin/users/550e8400.../impersonate"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Trips ──────────────────────────────────────────────────
+  /api/v1/admin/trips:
+    get:
+      operationId: listTrips
+      tags: [Trips]
+      summary: Listar y buscar viajes
+      description: |
+        Lista viajes con filtros opcionales. Agrega datos de booking-service.
+        Paginación por cursor.
+      parameters:
+        - name: route_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por ruta"
+        - name: driver_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por conductor"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [SCHEDULED, IN_PROGRESS, COMPLETED, CANCELLED]
+          description: "Filtrar por estado del viaje"
+        - name: date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Filtrar por fecha exacta (YYYY-MM-DD)"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de viajes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedTripList"
+              example:
+                data:
+                  - id: "t001-e29b-41d4-a716-446655440000"
+                    route_name: "Quito — Ambato"
+                    driver_name: "Juan Pérez"
+                    departure_at: "2026-05-06T08:00:00Z"
+                    status: "COMPLETED"
+                    passengers_count: 12
+                    revenue: 150.00
+                next_cursor: "eyJpZCI6InQwMDEuLi4ifQ=="
+                has_more: true
+                total_count: 9540
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/trips/{id}:
+    get:
+      operationId: getTripDetail
+      tags: [Trips]
+      summary: Obtener detalle de un viaje
+      description: |
+        Retorna información completa del viaje incluyendo reservas individuales,
+        pasajeros, ruta, conductor e información de pagos.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del viaje"
+      responses:
+        "200":
+          description: Detalle completo del viaje
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripDetail"
+              example:
+                id: "t001-e29b-41d4-a716-446655440000"
+                route:
+                  id: "r001"
+                  name: "Quito — Ambato"
+                  origin: "Terminal Quitumbe"
+                  destination: "Terminal Ambato"
+                driver:
+                  id: "660e8400-e29b-41d4-a716-446655440001"
+                  name: "Juan Pérez"
+                  phone: "+593992345678"
+                  rating: 4.85
+                departure_at: "2026-05-06T08:00:00Z"
+                arrival_at: "2026-05-06T10:30:00Z"
+                status: "COMPLETED"
+                vehicle:
+                  plate: "PBC-1234"
+                  model: "Hino AK"
+                  capacity: 40
+                bookings:
+                  - booking_id: "bk001"
+                    passenger_name: "María García"
+                    passenger_phone: "+593991234567"
+                    seats: 1
+                    amount: 12.50
+                    payment_status: "PAID"
+                    booked_at: "2026-05-05T20:00:00Z"
+                passengers_count: 12
+                total_revenue: 150.00
+                platform_fee: 22.50
+                driver_earning: 127.50
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Viaje no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "No existe un viaje con el ID proporcionado"
+                instance: "/api/v1/admin/trips/t001-e29b-41d4-a716-446655440000"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Finance ────────────────────────────────────────────────
+  /api/v1/admin/finance/summary:
+    get:
+      operationId: getFinanceSummary
+      tags: [Finance]
+      summary: Obtener resumen financiero
+      description: |
+        Retorna resumen financiero con desglose por periodo.
+        Agrega datos de payment-service.
+        Errores de negocio: INVALID_DATE_RANGE.
+      parameters:
+        - name: from_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: granularity
+          in: query
+          schema:
+            type: string
+            enum: [daily, weekly, monthly]
+            default: daily
+          description: "Granularidad de los data points"
+      responses:
+        "200":
+          description: Resumen financiero
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinanceSummary"
+              example:
+                total_revenue: 125400.00
+                platform_earnings: 18810.00
+                driver_payouts: 106590.00
+                refunds: 450.00
+                transactions_count: 9540
+                data_points:
+                  - period: "2026-05-01"
+                    revenue: 4520.50
+                    platform_fee: 678.08
+                    driver_earning: 3842.42
+                    refunds: 25.00
+                    trips: 342
+                  - period: "2026-05-02"
+                    revenue: 4100.00
+                    platform_fee: 615.00
+                    driver_earning: 3485.00
+                    refunds: 0.00
+                    trips: 310
+        "400":
+          description: Rango de fechas inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_DATE_RANGE
+                title: Rango de fechas inválido
+                status: 400
+                detail: "from_date debe ser anterior a to_date y el rango no puede exceder 365 días"
+                instance: "/api/v1/admin/finance/summary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/finance/transactions:
+    get:
+      operationId: listTransactions
+      tags: [Finance]
+      summary: Listar transacciones
+      description: |
+        Lista todas las transacciones con filtros opcionales.
+        Paginación por cursor.
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [PAYMENT, REFUND, PAYOUT, ADJUSTMENT]
+          description: "Filtrar por tipo de transacción"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, COMPLETED, FAILED, REVERSED]
+          description: "Filtrar por estado de transacción"
+        - name: user_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por usuario"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de transacciones
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedTransactionList"
+              example:
+                data:
+                  - id: "txn_a1b2c3d4e5f6"
+                    type: "PAYMENT"
+                    status: "COMPLETED"
+                    amount: 12.50
+                    currency: "USD"
+                    user_id: "550e8400-e29b-41d4-a716-446655440000"
+                    user_name: "María García"
+                    booking_id: "bk001"
+                    description: "Pago reserva Quito — Ambato"
+                    created_at: "2026-05-05T20:00:00Z"
+                next_cursor: "eyJ0eG5faWQiOiJ0eG5fYTFiMmMzLi4uIn0="
+                has_more: true
+                total_count: 24350
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/finance/payouts:
+    post:
+      operationId: triggerPayoutBatch
+      tags: [Finance]
+      summary: Ejecutar lote de pagos a conductores
+      description: |
+        Dispara un lote de pagos a conductores. Requiere rol SUPER_ADMIN.
+        Si driver_ids es vacío u omitido, se procesa pago a todos los conductores con saldo pendiente.
+        Delega la ejecución a payment-service.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TriggerPayoutRequest"
+            example:
+              driver_ids:
+                - "660e8400-e29b-41d4-a716-446655440001"
+                - "660e8400-e29b-41d4-a716-446655440002"
+              payout_date: "2026-05-07"
+      responses:
+        "202":
+          description: Lote de pagos en proceso
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayoutBatchResponse"
+              example:
+                batch_id: "batch_20260507_001"
+                drivers_count: 2
+                estimated_total: 5430.00
+                status: "PROCESSING"
+                created_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Solo SUPER_ADMIN puede ejecutar pagos
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: FORBIDDEN
+                title: Acceso denegado
+                status: 403
+                detail: "Solo SUPER_ADMIN puede ejecutar lotes de pago"
+                instance: "/api/v1/admin/finance/payouts"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Support ────────────────────────────────────────────────
+  /api/v1/admin/support/reports:
+    get:
+      operationId: listSupportReports
+      tags: [Support]
+      summary: Listar reportes de usuarios
+      description: |
+        Lista reportes enviados por usuarios. Delega a rating-service.
+        Paginación por cursor.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [OPEN, IN_REVIEW, RESOLVED, DISMISSED]
+          description: "Filtrar por estado del reporte"
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [SAFETY, BEHAVIOR, PAYMENT, SERVICE_QUALITY, OTHER]
+          description: "Filtrar por categoría"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de reportes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedReportList"
+              example:
+                data:
+                  - id: "rpt_001"
+                    reporter_id: "550e8400-e29b-41d4-a716-446655440000"
+                    reporter_name: "María García"
+                    reported_id: "660e8400-e29b-41d4-a716-446655440001"
+                    reported_name: "Juan Pérez"
+                    category: "BEHAVIOR"
+                    status: "OPEN"
+                    summary: "Conductor fue grosero durante el viaje"
+                    created_at: "2026-05-06T12:00:00Z"
+                next_cursor: "eyJycHRfaWQiOiJycHRfMDAxIn0="
+                has_more: true
+                total_count: 47
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/support/reports/{id}:
+    get:
+      operationId: getSupportReportDetail
+      tags: [Support]
+      summary: Obtener detalle de un reporte
+      description: |
+        Retorna información completa del reporte con contexto: perfiles de usuarios,
+        información del viaje y historial de chat si existe.
+        Errores de negocio: REPORT_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: "ID del reporte"
+      responses:
+        "200":
+          description: Detalle completo del reporte
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportReportDetail"
+              example:
+                id: "rpt_001"
+                reporter:
+                  id: "550e8400-e29b-41d4-a716-446655440000"
+                  name: "María García"
+                  phone: "+593991234567"
+                  role: "CLIENT"
+                  status: "ACTIVE"
+                reported:
+                  id: "660e8400-e29b-41d4-a716-446655440001"
+                  name: "Juan Pérez"
+                  phone: "+593992345678"
+                  role: "DRIVER"
+                  status: "ACTIVE"
+                category: "BEHAVIOR"
+                status: "OPEN"
+                summary: "Conductor fue grosero durante el viaje"
+                description: "El conductor levantó la voz y usó lenguaje inapropiado cuando le pedí cambiar la temperatura del aire."
+                trip:
+                  id: "t001-e29b-41d4-a716-446655440000"
+                  route_name: "Quito — Ambato"
+                  date: "2026-05-05"
+                chat_history:
+                  - sender: "reporter"
+                    message: "Hola, quiero reportar al conductor del viaje de hoy"
+                    sent_at: "2026-05-06T12:00:00Z"
+                created_at: "2026-05-06T12:00:00Z"
+                updated_at: "2026-05-06T12:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Reporte no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REPORT_NOT_FOUND
+                title: Reporte no encontrado
+                status: 404
+                detail: "No existe un reporte con el ID proporcionado"
+                instance: "/api/v1/admin/support/reports/rpt_001"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/support/reports/{id}/resolve:
+    post:
+      operationId: resolveSupportReport
+      tags: [Support]
+      summary: Resolver un reporte
+      description: |
+        Marca un reporte como resuelto o desestimado y aplica acción sobre el usuario reportado.
+        Requiere rol ADMIN o SUPER_ADMIN.
+        Errores de negocio: REPORT_NOT_FOUND.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: "ID del reporte"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveReportRequest"
+            example:
+              status: "RESOLVED"
+              notes: "Se verificó el incidente con grabación del viaje. Se aplica advertencia al conductor."
+              action: "WARNING"
+      responses:
+        "200":
+          description: Reporte resuelto
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+              example:
+                message: "Reporte resuelto con acción WARNING aplicada"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Reporte no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: REPORT_NOT_FOUND
+                title: Reporte no encontrado
+                status: 404
+                detail: "No existe un reporte con el ID proporcionado"
+                instance: "/api/v1/admin/support/reports/rpt_001/resolve"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Audit ──────────────────────────────────────────────────
+  /api/v1/admin/audit:
+    get:
+      operationId: queryAuditLog
+      tags: [Audit]
+      summary: Consultar log de auditoría
+      description: |
+        Retorna el log de todas las acciones administrativas realizadas en el sistema.
+        Paginación por cursor.
+      parameters:
+        - name: actor_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por ID del actor"
+        - name: action
+          in: query
+          schema:
+            type: string
+          description: "Filtrar por tipo de acción (ej: USER_STATUS_CHANGE, IMPERSONATE, PAYOUT_TRIGGER)"
+        - name: resource_type
+          in: query
+          schema:
+            type: string
+          description: "Filtrar por tipo de recurso (ej: USER, TRIP, REPORT, PAYOUT)"
+        - name: resource_id
+          in: query
+          schema:
+            type: string
+          description: "Filtrar por ID del recurso afectado"
+        - name: from_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de entradas de auditoría
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedAuditList"
+              example:
+                data:
+                  - id: "aud_001"
+                    actor_id: "a0000000-0000-4000-8000-000000000001"
+                    actor_email: "admin@ruky.com"
+                    action: "USER_STATUS_CHANGE"
+                    resource_type: "USER"
+                    resource_id: "660e8400-e29b-41d4-a716-446655440001"
+                    details:
+                      old_status: "ACTIVE"
+                      new_status: "SUSPENDED"
+                      reason: "Múltiples reportes de comportamiento inadecuado"
+                    ip_address: "190.95.200.45"
+                    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0"
+                    created_at: "2026-05-06T15:00:00Z"
+                next_cursor: "eyJhdWRfaWQiOiJhdWRfMDAxIn0="
+                has_more: true
+                total_count: 1230
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Reports (analytics) ────────────────────────────────────
+  /api/v1/admin/reports/popular-routes:
+    get:
+      operationId: getPopularRoutes
+      tags: [Reports]
+      summary: Obtener rutas más populares
+      description: |
+        Retorna las rutas con más reservas en el periodo indicado.
+        Errores de negocio: INVALID_DATE_RANGE.
+      parameters:
+        - name: from_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+          description: "Cantidad de rutas a retornar"
+      responses:
+        "200":
+          description: Lista de rutas populares
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RouteReport"
+              example:
+                - route_id: "r001"
+                  route_name: "Quito — Ambato"
+                  total_bookings: 3200
+                  total_revenue: 40000.00
+                  avg_occupancy: 0.78
+                  avg_rating: 4.72
+                - route_id: "r002"
+                  route_name: "Quito — Guayaquil"
+                  total_bookings: 2800
+                  total_revenue: 56000.00
+                  avg_occupancy: 0.85
+                  avg_rating: 4.65
+        "400":
+          description: Rango de fechas inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_DATE_RANGE
+                title: Rango de fechas inválido
+                status: 400
+                detail: "from_date debe ser anterior a to_date y el rango no puede exceder 365 días"
+                instance: "/api/v1/admin/reports/popular-routes"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/reports/driver-performance:
+    get:
+      operationId: getDriverPerformance
+      tags: [Reports]
+      summary: Obtener reporte de rendimiento de conductores
+      description: |
+        Retorna métricas de rendimiento por conductor en el periodo indicado.
+        Paginación por cursor.
+        Errores de negocio: INVALID_DATE_RANGE.
+      parameters:
+        - name: from_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+        - name: sort_by
+          in: query
+          schema:
+            type: string
+            enum: [trips, rating, earnings, acceptance_rate]
+            default: trips
+          description: "Campo de ordenamiento"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: "Cursor de paginación"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: "Cantidad de resultados por página"
+      responses:
+        "200":
+          description: Lista paginada de rendimiento de conductores
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedDriverPerformanceList"
+              example:
+                data:
+                  - driver_id: "660e8400-e29b-41d4-a716-446655440001"
+                    driver_name: "Juan Pérez"
+                    total_trips: 145
+                    avg_rating: 4.85
+                    total_earnings: 5430.00
+                    acceptance_rate: 0.95
+                    cancellation_rate: 0.02
+                    avg_response_time_s: 45
+                  - driver_id: "660e8400-e29b-41d4-a716-446655440002"
+                    driver_name: "Carlos Ramos"
+                    total_trips: 132
+                    avg_rating: 4.70
+                    total_earnings: 4890.00
+                    acceptance_rate: 0.88
+                    cancellation_rate: 0.05
+                    avg_response_time_s: 62
+                next_cursor: "eyJkcml2ZXJfaWQiOiI2NjBlODQwMC4uLiJ9"
+                has_more: true
+                total_count: 210
+        "400":
+          description: Rango de fechas inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_DATE_RANGE
+                title: Rango de fechas inválido
+                status: 400
+                detail: "from_date debe ser anterior a to_date y el rango no puede exceder 365 días"
+                instance: "/api/v1/admin/reports/driver-performance"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/reports/revenue-by-route:
+    get:
+      operationId: getRevenueByRoute
+      tags: [Reports]
+      summary: Obtener desglose de ingresos por ruta
+      description: |
+        Retorna el desglose de ingresos agrupado por ruta en el periodo indicado.
+        Errores de negocio: INVALID_DATE_RANGE.
+      parameters:
+        - name: from_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha desde (YYYY-MM-DD)"
+        - name: to_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          description: "Fecha hasta (YYYY-MM-DD)"
+      responses:
+        "200":
+          description: Desglose de ingresos por ruta
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RevenueByRoute"
+              example:
+                - route_id: "r001"
+                  route_name: "Quito — Ambato"
+                  category: "INTERPROVINCIAL"
+                  total_revenue: 40000.00
+                  platform_fee: 6000.00
+                  trip_count: 320
+                - route_id: "r002"
+                  route_name: "Quito — Guayaquil"
+                  category: "INTERPROVINCIAL"
+                  total_revenue: 56000.00
+                  platform_fee: 8400.00
+                  trip_count: 280
+        "400":
+          description: Rango de fechas inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_DATE_RANGE
+                title: Rango de fechas inválido
+                status: 400
+                detail: "from_date debe ser anterior a to_date y el rango no puede exceder 365 días"
+                instance: "/api/v1/admin/reports/revenue-by-route"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+  # ─── Drivers: suscripción mensual y bloqueo ─────────────────
+  # Pass-through a user-service (/api/v1/users/drivers/{id}/...) con el JWT del admin.
+  /api/v1/admin/drivers/{id}/subscription:
+    get:
+      operationId: getDriverSubscription
+      tags: [Drivers]
+      summary: Estado de suscripción y acceso del conductor
+      description: Roles ADMIN, SUPER_ADMIN, SUPPORT. Pagos ordenados del más reciente al más antiguo.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Suscripción del conductor
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverSubscription" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/admin/drivers/{id}/subscription/payments:
+    post:
+      operationId: recordDriverSubscriptionPayment
+      tags: [Drivers]
+      summary: Registrar pago de suscripción
+      description: |
+        Roles ADMIN, SUPER_ADMIN. Cada pago cubre los siguientes meses no pagados
+        a partir de max(mes actual, paidThrough + 1).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecordSubscriptionPaymentRequest" }
+            example: { months: 1, method: CASH, note: "Pago en oficina" }
+      responses:
+        "201":
+          description: Pago registrado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverSubscription" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/admin/drivers/{id}/block:
+    put:
+      operationId: blockDriver
+      tags: [Drivers]
+      summary: Bloquear al conductor (o editar el bloqueo vigente)
+      description: Roles ADMIN, SUPER_ADMIN. El mensaje es el que ve el conductor en la app.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BlockDriverRequest" }
+            example:
+              reason: PAYMENT_PENDING
+              message: "Tu cuenta está bloqueada por falta de pago de la suscripción mensual. Acércate a la administración para regularizarla."
+      responses:
+        "200":
+          description: Bloqueo guardado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverSubscription" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      operationId: unblockDriver
+      tags: [Drivers]
+      summary: Quitar el bloqueo administrativo
+      description: Roles ADMIN, SUPER_ADMIN.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Bloqueo eliminado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverSubscription" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    UpdateUserStatusRequest:
+      type: object
+      required: [status, reason]
+      properties:
+        status:
+          type: string
+          enum: [ACTIVE, SUSPENDED, DELETED]
+          description: "Nuevo estado del usuario"
+        reason:
+          type: string
+          maxLength: 500
+          description: "Razón del cambio de estado"
+
+    TriggerPayoutRequest:
+      type: object
+      required: [payout_date]
+      properties:
+        driver_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: "IDs de conductores. Si se omite, se procesan todos los pendientes"
+        payout_date:
+          type: string
+          format: date
+          description: "Fecha de ejecución del pago (YYYY-MM-DD)"
+
+    ResolveReportRequest:
+      type: object
+      required: [status, action]
+      properties:
+        status:
+          type: string
+          enum: [RESOLVED, DISMISSED]
+          description: "Resolución del reporte"
+        notes:
+          type: string
+          maxLength: 1000
+          description: "Notas internas del administrador"
+        action:
+          type: string
+          enum: [WARNING, SUSPENSION, BAN, NONE]
+          description: "Acción a aplicar sobre el usuario reportado"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    DashboardStats:
+      type: object
+      description: "KPIs de la plataforma por periodo"
+      required: [today, week, month, comparisons]
+      properties:
+        today:
+          $ref: "#/components/schemas/PeriodStats"
+        week:
+          $ref: "#/components/schemas/PeriodStats"
+        month:
+          $ref: "#/components/schemas/PeriodStats"
+        comparisons:
+          type: object
+          required: [trips_vs_last_week_pct, revenue_vs_last_month_pct]
+          properties:
+            trips_vs_last_week_pct:
+              type: number
+              format: double
+              description: "Cambio porcentual de viajes vs semana anterior"
+            revenue_vs_last_month_pct:
+              type: number
+              format: double
+              description: "Cambio porcentual de ingresos vs mes anterior"
+
+    PeriodStats:
+      type: object
+      description: "Métricas de un periodo"
+      required: [total_trips, active_drivers, active_clients, revenue, avg_rating]
+      properties:
+        total_trips:
+          type: integer
+          description: "Total de viajes en el periodo"
+        active_drivers:
+          type: integer
+          description: "Conductores activos en el periodo"
+        active_clients:
+          type: integer
+          description: "Clientes activos en el periodo"
+        revenue:
+          type: number
+          format: double
+          description: "Ingresos totales en USD"
+        avg_rating:
+          type: number
+          format: double
+          description: "Calificación promedio"
+
+    RealtimeData:
+      type: object
+      description: "Datos operativos en tiempo real"
+      required: [active_trips, searching_dispatches, online_drivers, trips_by_status, alerts]
+      properties:
+        active_trips:
+          type: integer
+          description: "Viajes activos en este momento"
+        searching_dispatches:
+          type: integer
+          description: "Despachos buscando conductor"
+        online_drivers:
+          type: integer
+          description: "Conductores en línea"
+        trips_by_status:
+          type: object
+          required: [scheduled, in_progress, completed_today]
+          properties:
+            scheduled:
+              type: integer
+              description: "Viajes programados"
+            in_progress:
+              type: integer
+              description: "Viajes en curso"
+            completed_today:
+              type: integer
+              description: "Viajes completados hoy"
+        alerts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Alert"
+          description: "Alertas activas del sistema"
+
+    Alert:
+      type: object
+      required: [type, message, severity, created_at]
+      properties:
+        type:
+          type: string
+          description: "Tipo de alerta (ej: HIGH_DEMAND, SERVICE_DEGRADED)"
+        message:
+          type: string
+          description: "Mensaje descriptivo de la alerta"
+        severity:
+          type: string
+          enum: [info, warning, critical]
+          description: "Nivel de severidad"
+        created_at:
+          type: string
+          format: date-time
+
+    AdminUserDetail:
+      type: object
+      description: "Detalle completo de un usuario para administración"
+      required: [id, phone, role, status, language, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        first_name:
+          type: string
+        last_name:
+          type: string
+        role:
+          type: string
+          enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+        status:
+          type: string
+          enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+        language:
+          type: string
+          example: "es"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        extended_profile:
+          type: object
+          nullable: true
+          description: "Datos extendidos de user-service"
+          properties:
+            cedula:
+              type: string
+            city:
+              type: string
+            emergency_contact_phone:
+              type: string
+        documents:
+          type: array
+          nullable: true
+          description: "Documentos del conductor (null si no es DRIVER)"
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                description: "Tipo de documento (ej: LICENSE, INSURANCE, VEHICLE_REGISTRATION)"
+              status:
+                type: string
+                enum: [PENDING, APPROVED, REJECTED]
+              url:
+                type: string
+                format: uri
+              uploaded_at:
+                type: string
+                format: date-time
+        kyc_status:
+          type: string
+          nullable: true
+          enum: [PENDING, APPROVED, REJECTED]
+          description: "Estado KYC (null si no aplica)"
+        recent_bookings:
+          type: array
+          description: "Últimas reservas del usuario"
+          items:
+            type: object
+            properties:
+              booking_id:
+                type: string
+              route_name:
+                type: string
+              date:
+                type: string
+                format: date
+              status:
+                type: string
+              amount:
+                type: number
+                format: double
+        rating_summary:
+          type: object
+          description: "Resumen de calificaciones"
+          properties:
+            avg_rating:
+              type: number
+              format: double
+            total_ratings:
+              type: integer
+        payment_history:
+          type: object
+          description: "Resumen de historial de pagos"
+          properties:
+            total_spent:
+              type: number
+              format: double
+              description: "Total gastado (clientes) o total ganado (conductores)"
+            last_payment_at:
+              type: string
+              format: date-time
+              nullable: true
+
+    TripSummary:
+      type: object
+      description: "Resumen de viaje para listados"
+      properties:
+        id:
+          type: string
+          format: uuid
+        route_name:
+          type: string
+        driver_name:
+          type: string
+        departure_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [SCHEDULED, IN_PROGRESS, COMPLETED, CANCELLED]
+        passengers_count:
+          type: integer
+        revenue:
+          type: number
+          format: double
+
+    TripDetail:
+      type: object
+      description: "Detalle completo de un viaje"
+      required: [id, route, driver, departure_at, status, bookings, passengers_count, total_revenue, platform_fee, driver_earning]
+      properties:
+        id:
+          type: string
+          format: uuid
+        route:
+          type: object
+          required: [id, name, origin, destination]
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+            origin:
+              type: string
+            destination:
+              type: string
+        driver:
+          type: object
+          required: [id, name, phone, rating]
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+            phone:
+              type: string
+            rating:
+              type: number
+              format: double
+        departure_at:
+          type: string
+          format: date-time
+        arrival_at:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [SCHEDULED, IN_PROGRESS, COMPLETED, CANCELLED]
+        vehicle:
+          type: object
+          properties:
+            plate:
+              type: string
+            model:
+              type: string
+            capacity:
+              type: integer
+        bookings:
+          type: array
+          items:
+            type: object
+            properties:
+              booking_id:
+                type: string
+              passenger_name:
+                type: string
+              passenger_phone:
+                type: string
+              seats:
+                type: integer
+              amount:
+                type: number
+                format: double
+              payment_status:
+                type: string
+                enum: [PENDING, PAID, REFUNDED]
+              booked_at:
+                type: string
+                format: date-time
+        passengers_count:
+          type: integer
+        total_revenue:
+          type: number
+          format: double
+        platform_fee:
+          type: number
+          format: double
+        driver_earning:
+          type: number
+          format: double
+
+    FinanceSummary:
+      type: object
+      description: "Resumen financiero con desglose por periodo"
+      required: [total_revenue, platform_earnings, driver_payouts, refunds, transactions_count, data_points]
+      properties:
+        total_revenue:
+          type: number
+          format: double
+          description: "Ingresos totales en USD"
+        platform_earnings:
+          type: number
+          format: double
+          description: "Ganancias de la plataforma"
+        driver_payouts:
+          type: number
+          format: double
+          description: "Pagos a conductores"
+        refunds:
+          type: number
+          format: double
+          description: "Total de reembolsos"
+        transactions_count:
+          type: integer
+          description: "Total de transacciones en el periodo"
+        data_points:
+          type: array
+          description: "Desglose por periodo según granularidad"
+          items:
+            type: object
+            required: [period, revenue, platform_fee, driver_earning, refunds, trips]
+            properties:
+              period:
+                type: string
+                description: "Etiqueta del periodo (ej: 2026-05-01, Semana 18, Mayo 2026)"
+              revenue:
+                type: number
+                format: double
+              platform_fee:
+                type: number
+                format: double
+              driver_earning:
+                type: number
+                format: double
+              refunds:
+                type: number
+                format: double
+              trips:
+                type: integer
+
+    TransactionSummary:
+      type: object
+      description: "Resumen de transacción para listados"
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [PAYMENT, REFUND, PAYOUT, ADJUSTMENT]
+        status:
+          type: string
+          enum: [PENDING, COMPLETED, FAILED, REVERSED]
+        amount:
+          type: number
+          format: double
+        currency:
+          type: string
+          example: "USD"
+        user_id:
+          type: string
+          format: uuid
+        user_name:
+          type: string
+        booking_id:
+          type: string
+          nullable: true
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    PayoutBatchResponse:
+      type: object
+      required: [batch_id, drivers_count, estimated_total, status, created_at]
+      properties:
+        batch_id:
+          type: string
+          description: "Identificador del lote de pagos"
+        drivers_count:
+          type: integer
+          description: "Cantidad de conductores incluidos"
+        estimated_total:
+          type: number
+          format: double
+          description: "Monto total estimado del lote en USD"
+        status:
+          type: string
+          enum: [PROCESSING, COMPLETED, FAILED]
+          description: "Estado del lote"
+        created_at:
+          type: string
+          format: date-time
+
+    SupportReportSummary:
+      type: object
+      description: "Resumen de reporte para listados"
+      properties:
+        id:
+          type: string
+        reporter_id:
+          type: string
+          format: uuid
+        reporter_name:
+          type: string
+        reported_id:
+          type: string
+          format: uuid
+        reported_name:
+          type: string
+        category:
+          type: string
+          enum: [SAFETY, BEHAVIOR, PAYMENT, SERVICE_QUALITY, OTHER]
+        status:
+          type: string
+          enum: [OPEN, IN_REVIEW, RESOLVED, DISMISSED]
+        summary:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    SupportReportDetail:
+      type: object
+      description: "Detalle completo de un reporte de soporte"
+      required: [id, reporter, reported, category, status, summary, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        reporter:
+          type: object
+          required: [id, name, phone, role, status]
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+            phone:
+              type: string
+            role:
+              type: string
+              enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+            status:
+              type: string
+              enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        reported:
+          type: object
+          required: [id, name, phone, role, status]
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+            phone:
+              type: string
+            role:
+              type: string
+              enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+            status:
+              type: string
+              enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        category:
+          type: string
+          enum: [SAFETY, BEHAVIOR, PAYMENT, SERVICE_QUALITY, OTHER]
+        status:
+          type: string
+          enum: [OPEN, IN_REVIEW, RESOLVED, DISMISSED]
+        summary:
+          type: string
+        description:
+          type: string
+          nullable: true
+        trip:
+          type: object
+          nullable: true
+          description: "Viaje asociado al reporte (si aplica)"
+          properties:
+            id:
+              type: string
+              format: uuid
+            route_name:
+              type: string
+            date:
+              type: string
+              format: date
+        chat_history:
+          type: array
+          nullable: true
+          description: "Historial de chat si existe"
+          items:
+            type: object
+            properties:
+              sender:
+                type: string
+              message:
+                type: string
+              sent_at:
+                type: string
+                format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AuditEntry:
+      type: object
+      description: "Entrada de log de auditoría"
+      required: [id, actor_id, actor_email, action, resource_type, resource_id, ip_address, user_agent, created_at]
+      properties:
+        id:
+          type: string
+        actor_id:
+          type: string
+          format: uuid
+          description: "ID del administrador que realizó la acción"
+        actor_email:
+          type: string
+          format: email
+          description: "Email del administrador"
+        action:
+          type: string
+          description: "Tipo de acción (ej: USER_STATUS_CHANGE, IMPERSONATE, PAYOUT_TRIGGER, REPORT_RESOLVE)"
+        resource_type:
+          type: string
+          description: "Tipo de recurso afectado (ej: USER, TRIP, REPORT, PAYOUT)"
+        resource_id:
+          type: string
+          description: "ID del recurso afectado"
+        details:
+          type: object
+          additionalProperties: true
+          description: "Detalles adicionales de la acción (JSON libre)"
+        ip_address:
+          type: string
+          description: "Dirección IP del actor"
+        user_agent:
+          type: string
+          description: "User-Agent del navegador"
+        created_at:
+          type: string
+          format: date-time
+
+    RouteReport:
+      type: object
+      description: "Reporte de popularidad de una ruta"
+      required: [route_id, route_name, total_bookings, total_revenue, avg_occupancy, avg_rating]
+      properties:
+        route_id:
+          type: string
+          format: uuid
+        route_name:
+          type: string
+        total_bookings:
+          type: integer
+          description: "Total de reservas en el periodo"
+        total_revenue:
+          type: number
+          format: double
+          description: "Ingresos totales de la ruta en USD"
+        avg_occupancy:
+          type: number
+          format: double
+          description: "Ocupación promedio (0.0 a 1.0)"
+        avg_rating:
+          type: number
+          format: double
+          description: "Calificación promedio de la ruta"
+
+    DriverPerformance:
+      type: object
+      description: "Métricas de rendimiento de un conductor"
+      required: [driver_id, driver_name, total_trips, avg_rating, total_earnings, acceptance_rate, cancellation_rate, avg_response_time_s]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+        driver_name:
+          type: string
+        total_trips:
+          type: integer
+          description: "Total de viajes completados"
+        avg_rating:
+          type: number
+          format: double
+          description: "Calificación promedio"
+        total_earnings:
+          type: number
+          format: double
+          description: "Ganancias totales en USD"
+        acceptance_rate:
+          type: number
+          format: double
+          description: "Tasa de aceptación (0.0 a 1.0)"
+        cancellation_rate:
+          type: number
+          format: double
+          description: "Tasa de cancelación (0.0 a 1.0)"
+        avg_response_time_s:
+          type: integer
+          description: "Tiempo promedio de respuesta en segundos"
+
+    RevenueByRoute:
+      type: object
+      description: "Desglose de ingresos de una ruta"
+      required: [route_id, route_name, category, total_revenue, platform_fee, trip_count]
+      properties:
+        route_id:
+          type: string
+          format: uuid
+        route_name:
+          type: string
+        category:
+          type: string
+          description: "Categoría de la ruta (ej: INTERPROVINCIAL, URBANO, CANTONAL)"
+        total_revenue:
+          type: number
+          format: double
+          description: "Ingresos totales en USD"
+        platform_fee:
+          type: number
+          format: double
+          description: "Comisión de la plataforma en USD"
+        trip_count:
+          type: integer
+          description: "Cantidad de viajes"
+
+    DriverAccess:
+      type: object
+      required: [enabled, reason, message]
+      properties:
+        enabled: { type: boolean }
+        reason:
+          type: [string, "null"]
+          enum: [SUBSCRIPTION_UNPAID, PAYMENT_PENDING, ADMINISTRATIVE, OTHER, null]
+        message: { type: [string, "null"] }
+    DriverSubscription:
+      type: object
+      required: [driverId, monthlyFee, currency, currentPeriod, paidThrough, subscriptionActive, block, access, payments]
+      properties:
+        driverId: { type: string, format: uuid }
+        monthlyFee: { type: number, example: 25 }
+        currency: { type: string, enum: [USD] }
+        currentPeriod: { type: string, pattern: '^\d{4}-\d{2}$', example: "2026-11" }
+        paidThrough: { type: [string, "null"], example: "2026-11" }
+        subscriptionActive: { type: boolean }
+        block:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [reason, message, blockedAt, blockedBy]
+              properties:
+                reason: { type: string, enum: [PAYMENT_PENDING, ADMINISTRATIVE, OTHER] }
+                message: { type: string }
+                blockedAt: { type: string, format: date-time }
+                blockedBy: { type: [string, "null"], format: uuid }
+        access: { $ref: "#/components/schemas/DriverAccess" }
+        payments:
+          type: array
+          items:
+            type: object
+            required: [id, period, amount, method, note, recordedBy, createdAt]
+            properties:
+              id: { type: string, format: uuid }
+              period: { type: string, example: "2026-11" }
+              amount: { type: number }
+              method: { type: string, enum: [CASH, TRANSFER, CARD, OTHER] }
+              note: { type: [string, "null"] }
+              recordedBy: { type: [string, "null"], format: uuid }
+              createdAt: { type: string, format: date-time }
+    RecordSubscriptionPaymentRequest:
+      type: object
+      required: [months, method]
+      properties:
+        months: { type: integer, minimum: 1, maximum: 12 }
+        amountPerMonth: { type: number, description: "Por defecto monthlyFee" }
+        method: { type: string, enum: [CASH, TRANSFER, CARD, OTHER] }
+        note: { type: string, maxLength: 300 }
+    BlockDriverRequest:
+      type: object
+      required: [reason, message]
+      properties:
+        reason: { type: string, enum: [PAYMENT_PENDING, ADMINISTRATIVE, OTHER] }
+        message: { type: string, minLength: 5, maxLength: 500 }
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    ImpersonateResponse:
+      type: object
+      required: [temp_token, expires_in, impersonated_user]
+      properties:
+        temp_token:
+          type: string
+          description: "Token temporal para actuar como el usuario"
+        expires_in:
+          type: integer
+          description: "Segundos hasta expiración del token"
+          example: 3600
+        impersonated_user:
+          type: object
+          required: [id, role]
+          properties:
+            id:
+              type: string
+              format: uuid
+            role:
+              type: string
+              enum: [CLIENT, DRIVER, ADMIN, SUPPORT]
+
+    # ─── Paginated Wrappers ────────────────────────────────────
+    PaginatedUserList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserSummary"
+        next_cursor:
+          type: string
+          nullable: true
+          description: "Cursor para la siguiente página (null si no hay más)"
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+          description: "Cantidad total de resultados"
+
+    UserSummary:
+      type: object
+      description: "Resumen de usuario para listados administrativos"
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        first_name:
+          type: string
+        last_name:
+          type: string
+        role:
+          type: string
+          enum: [CLIENT, DRIVER, ADMIN, SUPER_ADMIN, SUPPORT]
+        status:
+          type: string
+          enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, DELETED]
+        avatar_url:
+          type: string
+          format: uri
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    PaginatedTripList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TripSummary"
+        next_cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+
+    PaginatedTransactionList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TransactionSummary"
+        next_cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+
+    PaginatedReportList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/SupportReportSummary"
+        next_cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+
+    PaginatedAuditList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEntry"
+        next_cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+
+    PaginatedDriverPerformanceList:
+      type: object
+      required: [data, has_more, total_count]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/DriverPerformance"
+        next_cursor:
+          type: string
+          nullable: true
+        has_more:
+          type: boolean
+        total_count:
+          type: integer
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: USER_NOT_FOUND, CANNOT_MODIFY_SUPER_ADMIN)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/admin/..."
+            errors:
+              - field: status
+                message: "Debe ser uno de: ACTIVE, SUSPENDED, DELETED"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/admin/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes (requiere ADMIN, SUPER_ADMIN o SUPPORT)"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/admin/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/admin/..."

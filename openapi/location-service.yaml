@@ -1,0 +1,1112 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Location Service API
+  version: 1.0.0
+  description: |
+    Servicio de localización en tiempo real de la plataforma Ruky.
+    Ingesta de pings GPS de conductores (HTTP y WebSocket), búsqueda de conductores cercanos,
+    historial de posiciones, tracking de viajes en tiempo real y geovallas.
+    Go/Fiber de alto rendimiento con TimescaleDB como almacén de series temporales.
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3007
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Tracking
+    description: Ingesta y consulta de posiciones GPS de conductores
+  - name: Geofence
+    description: Verificación de zonas operativas y eventos de geovallas
+  - name: WebSocket
+    description: Streaming de ubicación en tiempo real (driver y pasajero)
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Tracking ──────────────────────────────────────────────
+  /api/v1/locations/ping:
+    post:
+      operationId: ingestLocationPing
+      tags: [Tracking]
+      summary: Enviar ping de ubicación GPS
+      description: |
+        Ingesta de señal GPS del conductor autenticado (driverId = `sub` del JWT).
+        Rate limit: 1 ping cada 3 s por conductor.
+
+        **Disponibilidad**: el conductor solo se indexa en `drivers:online` (y se vuelve
+        despachable) si existe la marca de user-service `driver:availability:{driverId}`
+        (POST /api/v1/drivers/me/online). Sin la marca el ping responde 200 con
+        `indexed: false, reason: DRIVER_NOT_AVAILABLE`; si trae un viaje
+        (`tripInstanceId` o viaje privado) igual se guarda en el historial y se difunde
+        al WebSocket del viaje, pero sin indexar al conductor.
+
+        Claves aceptadas en camelCase y snake_case. `tripInstanceId` con el formato
+        `private-{requestId}` se interpreta como viaje privado (dispatch-service).
+        `categoryId` se guarda en el estado del conductor y alimenta el filtro de
+        categoría de `GET /drivers/nearby`.
+        Errores de negocio: INVALID_COORDINATES, ACCURACY_TOO_LOW, TELEPORTATION_DETECTED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PingRequest"
+            example:
+              lat: -0.180653
+              lng: -78.467834
+              heading: 180
+              speed: 8.4
+              accuracy: 8
+              tripInstanceId: "b10e8400-e29b-41d4-a716-446655440010"
+              categoryId: "c0000000-0000-4000-8000-000000000001"
+              vehiclePlate: "PBA-1234"
+      responses:
+        "200":
+          description: Ping aceptado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PingResponse"
+              examples:
+                indexed:
+                  value: { status: ok, indexed: true }
+                notAvailable:
+                  value: { status: ok, indexed: false, reason: DRIVER_NOT_AVAILABLE }
+        "400":
+          description: Coordenadas, precisión o ids inválidos
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_COORDINATES
+                title: Coordenadas inválidas
+                status: 400
+                detail: "Las coordenadas proporcionadas no son válidas (lat: -90..90, lng: -180..180)"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/locations/drivers/nearby:
+    get:
+      operationId: findNearbyDrivers
+      tags: [Tracking]
+      x-internal: true
+      summary: Buscar conductores cercanos disponibles
+      description: |
+        Busca conductores indexados (disponibles y con ping vigente, TTL 30 s) dentro de un
+        radio. Consumido por dispatch-service con token de servicio. Requiere JWT.
+        `radiusKm`/`radius_km` y `categoryId`/`category_id` son equivalentes
+        (prevalece camelCase si llegan ambos).
+        Errores de negocio: INVALID_COORDINATES, VALIDATION_ERROR.
+      parameters:
+        - { name: lat, in: query, required: true, schema: { type: number, format: double, minimum: -90, maximum: 90 }, example: -0.180653 }
+        - { name: lng, in: query, required: true, schema: { type: number, format: double, minimum: -180, maximum: 180 }, example: -78.467834 }
+        - name: radiusKm
+          in: query
+          required: false
+          schema: { type: number, format: double, default: 5, exclusiveMinimum: 0, maximum: 50 }
+          description: "Radio en km (alias: radius_km)"
+        - name: radius_km
+          in: query
+          required: false
+          schema: { type: number, format: double }
+          description: "Alias snake_case de radiusKm"
+        - name: categoryId
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+          description: "Filtrar por categoría de vehículo (alias: category_id)"
+        - name: category_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+          description: "Alias snake_case de categoryId"
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 20, minimum: 1, maximum: 100 } }
+      responses:
+        "200":
+          description: Conductores cercanos ordenados por distancia
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drivers, count]
+                properties:
+                  drivers:
+                    type: array
+                    items: { $ref: "#/components/schemas/NearbyDriverLive" }
+                  count: { type: integer }
+              example:
+                count: 1
+                drivers:
+                  - driverId: "550e8400-e29b-41d4-a716-446655440001"
+                    lat: -0.1810
+                    lng: -78.4675
+                    heading: 90
+                    speed: 0
+                    categoryId: "c0000000-0000-4000-8000-000000000001"
+                    vehiclePlate: "PBA-1234"
+                    distanceKm: 0.05
+        "400":
+          description: Coordenadas o parámetros inválidos
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/location/drivers/{id}/history:
+    get:
+      operationId: getDriverLocationHistory
+      tags: [Tracking]
+      summary: Obtener historial de ubicaciones de un conductor
+      description: |
+        Retorna el historial de posiciones GPS de un conductor en un rango de tiempo.
+        Acceso restringido a roles ADMIN, SUPER_ADMIN o llamadas internas (x-internal).
+        El rango máximo por consulta es de 24 horas.
+        Si se proporciona trip_instance_id, filtra solo los pings de ese viaje.
+        Errores de negocio: DRIVER_NOT_FOUND, QUERY_RANGE_TOO_LARGE.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del conductor"
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: "Inicio del rango (ISO 8601)"
+          example: "2026-05-06T10:00:00Z"
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: "Fin del rango (ISO 8601)"
+          example: "2026-05-06T12:00:00Z"
+        - name: trip_instance_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: "Filtrar por viaje específico"
+      responses:
+        "200":
+          description: Historial de posiciones del conductor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocationHistoryResponse"
+              example:
+                points:
+                  - latitude: -2.170998
+                    longitude: -79.922359
+                    speed: 32.5
+                    heading: 180
+                    ts: "2026-05-06T10:00:03Z"
+                  - latitude: -2.171200
+                    longitude: -79.922100
+                    speed: 28.0
+                    heading: 175
+                    ts: "2026-05-06T10:00:06Z"
+                total: 2400
+        "400":
+          description: Rango de consulta excede 24 horas
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: QUERY_RANGE_TOO_LARGE
+                title: Rango de consulta demasiado amplio
+                status: 400
+                detail: "El rango máximo por consulta es de 24 horas. Rango solicitado: 48h"
+                instance: "/api/v1/location/drivers/{id}/history"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Conductor no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: DRIVER_NOT_FOUND
+                title: Conductor no encontrado
+                status: 404
+                detail: "No se encontró un conductor con el ID proporcionado"
+                instance: "/api/v1/location/drivers/{id}/history"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/location/trips/{trip_id}/track:
+    get:
+      operationId: getTripTrack
+      tags: [Tracking]
+      summary: Obtener datos de tracking en tiempo real de un viaje
+      description: |
+        Retorna la ubicación actual del conductor, ETA, polilínea de la ruta
+        y la próxima parada para un viaje activo.
+        Solo accesible por el pasajero del viaje (CLIENT autenticado).
+        Errores de negocio: TRIP_NOT_FOUND, UNAUTHORIZED_TRACKING.
+      parameters:
+        - name: trip_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del viaje a rastrear"
+      responses:
+        "200":
+          description: Datos de tracking del viaje
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripTrack"
+              example:
+                driver:
+                  latitude: -2.171200
+                  longitude: -79.922100
+                  heading: 180
+                  speed: 35.2
+                  last_ping_at: "2026-05-06T15:00:02Z"
+                eta_minutes: 8.5
+                route_polyline:
+                  type: "LineString"
+                  coordinates:
+                    - [-79.922100, -2.171200]
+                    - [-79.923500, -2.172800]
+                    - [-79.925000, -2.175000]
+                next_stop:
+                  name: "Parada Central"
+                  eta_minutes: 3.2
+                status: "EN_ROUTE"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: No autorizado para rastrear este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: UNAUTHORIZED_TRACKING
+                title: Tracking no autorizado
+                status: 403
+                detail: "No tienes permiso para rastrear este viaje. Solo el pasajero puede acceder"
+                instance: "/api/v1/location/trips/{trip_id}/track"
+        "404":
+          description: Viaje no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "No se encontró un viaje activo con el ID proporcionado"
+                instance: "/api/v1/location/trips/{trip_id}/track"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Geofence ──────────────────────────────────────────────
+  /api/v1/location/geofence/check:
+    post:
+      operationId: checkGeofence
+      tags: [Geofence]
+      x-internal: true
+      summary: Verificar si un punto está dentro de la zona operativa
+      description: |
+        Evalúa si las coordenadas proporcionadas caen dentro de una zona operativa de Ruky.
+        Endpoint interno consumido por otros servicios (matching, booking).
+        Errores de negocio: INVALID_COORDINATES, ZONE_NOT_FOUND.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GeofenceCheckRequest"
+            example:
+              latitude: -2.170998
+              longitude: -79.922359
+      responses:
+        "200":
+          description: Resultado de la verificación de geovalla
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GeofenceCheckResult"
+              example:
+                inside: true
+                zone_id: "z0000000-0000-4000-8000-000000000001"
+                zone_name: "Guayaquil Centro"
+        "400":
+          description: Coordenadas inválidas
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_COORDINATES
+                title: Coordenadas inválidas
+                status: 400
+                detail: "Latitud debe estar entre -90 y 90, longitud entre -180 y 180"
+                instance: "/api/v1/location/geofence/check"
+
+  /api/v1/location/geofence/events:
+    post:
+      operationId: recordGeofenceEvent
+      tags: [Geofence]
+      x-internal: true
+      summary: Registrar evento de geovalla
+      description: |
+        Registra un evento de entrada o salida de una geovalla.
+        Endpoint interno invocado cuando el servicio detecta que un conductor
+        entra o sale del radio de una zona de recogida, zona de entrega,
+        límite operativo o radio de parada.
+        Almacenado en hypertable TimescaleDB.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GeofenceEvent"
+            example:
+              driver_id: "550e8400-e29b-41d4-a716-446655440001"
+              trip_instance_id: "b10e8400-e29b-41d4-a716-446655440010"
+              fence_type: "STOP_RADIUS"
+              fence_ref_id: "s0000000-0000-4000-8000-000000000005"
+              event: "ENTER"
+      responses:
+        "201":
+          description: Evento de geovalla registrado
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  # ─── WebSocket ─────────────────────────────────────────────
+  /api/v1/location/ws/driver:
+    get:
+      operationId: wsDriverLocationStream
+      tags: [WebSocket]
+      summary: "[WS] Streaming de ubicación del conductor"
+      description: |
+        **Protocolo: WebSocket** — Upgrade vía `GET` con cabecera `Upgrade: websocket`.
+
+        Canal bidireccional para el conductor autenticado (DRIVER).
+        El conductor envía pings de ubicación en formato JSON con el mismo esquema
+        que `POST /ping`. El servidor responde con acknowledgements y comandos.
+
+        **Autenticación:** JWT Bearer token enviado como query param `?token=<jwt>`
+        o cabecera `Authorization` durante el handshake.
+
+        ---
+
+        **Mensaje del cliente (Driver -> Servidor):**
+        ```json
+        {
+          "latitude": -2.170998,
+          "longitude": -79.922359,
+          "altitude": 4.5,
+          "speed": 32.5,
+          "heading": 180.0,
+          "accuracy": 8.0,
+          "trip_instance_id": "b10e8400-e29b-41d4-a716-446655440010"
+        }
+        ```
+        Schema: `#/components/schemas/LocationPing`
+
+        ---
+
+        **Mensaje del servidor (Servidor -> Driver):**
+        ```json
+        {
+          "type": "ACK",
+          "ts": "2026-05-06T15:00:02Z"
+        }
+        ```
+        ```json
+        {
+          "type": "COMMAND",
+          "command": "SET_INTERVAL",
+          "payload": { "interval_ms": 3000 }
+        }
+        ```
+        Schema: `#/components/schemas/WsDriverServerMessage`
+
+        ---
+
+        **Frecuencia:** cada 3 s en viaje activo, cada 10 s en reposo.
+        El servidor puede enviar comando `SET_INTERVAL` para ajustar la frecuencia.
+      parameters:
+        - name: token
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "JWT Bearer token (alternativa a cabecera Authorization)"
+      responses:
+        "101":
+          description: Upgrade a WebSocket exitoso
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/location/ws/track/{trip_id}:
+    get:
+      operationId: wsPassengerTripTrack
+      tags: [WebSocket]
+      summary: "[WS] Tracking en tiempo real de viaje para pasajero"
+      description: |
+        **Protocolo: WebSocket** — Upgrade vía `GET` con cabecera `Upgrade: websocket`.
+
+        Canal de solo lectura para el pasajero (CLIENT) de un viaje activo.
+        El servidor emite actualizaciones de ubicación del conductor cada 3 s
+        mientras el viaje está en curso.
+
+        **Autenticación:** JWT Bearer token enviado como query param `?token=<jwt>`
+        o cabecera `Authorization` durante el handshake.
+        Solo el pasajero asignado al viaje puede conectarse.
+
+        ---
+
+        **Mensaje del servidor (Servidor -> Pasajero):**
+        ```json
+        {
+          "latitude": -2.171200,
+          "longitude": -79.922100,
+          "heading": 180,
+          "speed": 35.2,
+          "eta_minutes": 8.5,
+          "next_stop": {
+            "name": "Parada Central",
+            "eta_minutes": 3.2
+          }
+        }
+        ```
+        Schema: `#/components/schemas/WsTrackUpdate`
+
+        ---
+
+        **Eventos especiales del servidor:**
+        ```json
+        {
+          "type": "TRIP_STATUS_CHANGED",
+          "status": "COMPLETED"
+        }
+        ```
+        El servidor cierra la conexión cuando el viaje finaliza o se cancela.
+
+        ---
+
+        Errores de negocio: TRIP_NOT_FOUND, UNAUTHORIZED_TRACKING.
+      parameters:
+        - name: trip_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID del viaje a rastrear"
+        - name: token
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "JWT Bearer token (alternativa a cabecera Authorization)"
+      responses:
+        "101":
+          description: Upgrade a WebSocket exitoso
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: No autorizado para rastrear este viaje
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: UNAUTHORIZED_TRACKING
+                title: Tracking no autorizado
+                status: 403
+                detail: "No tienes permiso para rastrear este viaje. Solo el pasajero puede acceder"
+                instance: "/api/v1/location/ws/track/{trip_id}"
+        "404":
+          description: Viaje no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: TRIP_NOT_FOUND
+                title: Viaje no encontrado
+                status: 404
+                detail: "No se encontró un viaje activo con el ID proporcionado"
+                instance: "/api/v1/location/ws/track/{trip_id}"
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request / Core Schemas ─────────────────────────────────
+  schemas:
+    PingRequest:
+      type: object
+      description: |
+        Body real de POST /api/v1/locations/ping. Se aceptan también los alias
+        tripId / trip_instance_id / trip_id, category_id, vehicle_plate,
+        dispatch_request_id / requestId / request_id.
+      required: [lat, lng, accuracy]
+      properties:
+        lat: { type: number, format: double, minimum: -90, maximum: 90 }
+        lng: { type: number, format: double, minimum: -180, maximum: 180 }
+        heading: { type: number, format: double, description: "Grados 0-359" }
+        speed: { type: number, format: double, description: "Velocidad reportada por el dispositivo" }
+        accuracy: { type: number, format: double, exclusiveMinimum: 0, maximum: 100, description: "Precisión GPS en metros (máx 100)" }
+        tripInstanceId:
+          type: string
+          description: "UUID del viaje compartido en curso, o `private-{requestId}` para un viaje privado"
+        dispatchRequestId: { type: string, format: uuid, description: "Viaje privado (dispatch-service) en curso" }
+        categoryId: { type: string, format: uuid, description: "Categoría del vehículo (filtro de nearby)" }
+        vehiclePlate: { type: string }
+
+    PingResponse:
+      type: object
+      required: [status, indexed]
+      properties:
+        status: { type: string, enum: [ok] }
+        indexed: { type: boolean, description: "true si el conductor quedó despachable (drivers:online)" }
+        reason: { type: string, enum: [DRIVER_NOT_AVAILABLE] }
+
+    NearbyDriverLive:
+      type: object
+      required: [driverId, lat, lng, distanceKm]
+      properties:
+        driverId: { type: string, format: uuid }
+        lat: { type: number, format: double }
+        lng: { type: number, format: double }
+        heading: { type: number, format: double }
+        speed: { type: number, format: double }
+        categoryId: { type: string, format: uuid }
+        vehiclePlate: { type: string }
+        distanceKm: { type: number, format: double }
+
+    DriverWentOfflineEvent:
+      type: object
+      description: |
+        RabbitMQ `location.events` / routing key `location.driver_went_offline`
+        (envelope Go outbox: event_id, event_type, aggregate_type=driver, aggregate_id,
+        payload, timestamp, metadata). Emitido cuando expira `driver:status:{id}`
+        (sin ping 30 s); el conductor sale de `drivers:online`.
+        Consumidores: user-service (marca OFFLINE), notification-service (alerta a ops si hay viaje).
+      required: [driverId, reason, timestamp]
+      properties:
+        driverId: { type: string, format: uuid }
+        reason: { type: string, enum: [GPS_TTL_EXPIRED] }
+        tripInstanceId: { type: string, format: uuid, description: "Viaje compartido del último ping, si había" }
+        requestId: { type: string, format: uuid, description: "Viaje privado del último ping, si había" }
+        lastSeenAt: { type: string, format: date-time }
+        lat: { type: number, format: double }
+        lng: { type: number, format: double }
+        timestamp: { type: string, format: date-time }
+
+    DriverGpsTimeoutEvent:
+      type: object
+      description: |
+        RabbitMQ `location.events` / routing key `driver.gps_timeout` (mismo envelope).
+        Emitido una sola vez cuando un conductor que se desconectó con viaje activo
+        (tripInstanceId o requestId) no envía pings durante DRIVER_GPS_TIMEOUT_SECONDS
+        (default 60 s). Un ping nuevo antes del plazo cancela la alerta.
+        Consumidor: booking-service (Caso 5E).
+      required: [driverId, secondsWithoutGps, timestamp]
+      properties:
+        driverId: { type: string, format: uuid }
+        tripInstanceId: { type: string, format: uuid }
+        requestId: { type: string, format: uuid }
+        secondsWithoutGps: { type: integer }
+        lastSeenAt: { type: string, format: date-time }
+        lastKnownLocation:
+          type: object
+          properties:
+            lat: { type: number, format: double }
+            lng: { type: number, format: double }
+        timestamp: { type: string, format: date-time }
+
+    LocationPing:
+      type: object
+      description: "Ping de ubicación GPS enviado por el conductor"
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          description: "Latitud WGS84"
+          example: -2.170998
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          description: "Longitud WGS84"
+          example: -79.922359
+        altitude:
+          type: number
+          format: double
+          description: "Altitud en metros sobre el nivel del mar"
+          example: 4.5
+        speed:
+          type: number
+          format: double
+          minimum: 0
+          description: "Velocidad en km/h"
+          example: 32.5
+        heading:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 360
+          description: "Dirección en grados (0 = Norte, 90 = Este, 180 = Sur, 270 = Oeste)"
+          example: 180.0
+        accuracy:
+          type: number
+          format: double
+          minimum: 0
+          description: "Precisión GPS en metros"
+          example: 8.0
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "ID del viaje en curso (null si conductor en espera)"
+
+    NearbyDriver:
+      type: object
+      description: "Conductor disponible cercano al punto de referencia"
+      required: [driver_id, latitude, longitude, distance_m, last_ping_at]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+          description: "ID del conductor"
+        latitude:
+          type: number
+          format: double
+          description: "Última latitud conocida"
+        longitude:
+          type: number
+          format: double
+          description: "Última longitud conocida"
+        distance_m:
+          type: number
+          format: double
+          description: "Distancia al punto de referencia en metros"
+        heading:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 360
+          description: "Dirección actual en grados"
+        speed:
+          type: number
+          format: double
+          description: "Velocidad actual en km/h"
+        vehicle_category_id:
+          type: string
+          format: uuid
+          description: "Categoría de vehículo del conductor"
+        last_ping_at:
+          type: string
+          format: date-time
+          description: "Timestamp del último ping recibido"
+
+    LocationHistory:
+      type: object
+      description: "Punto individual del historial de ubicaciones"
+      required: [latitude, longitude, ts]
+      properties:
+        latitude:
+          type: number
+          format: double
+          description: "Latitud WGS84"
+        longitude:
+          type: number
+          format: double
+          description: "Longitud WGS84"
+        speed:
+          type: number
+          format: double
+          description: "Velocidad en km/h"
+        heading:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 360
+          description: "Dirección en grados"
+        ts:
+          type: string
+          format: date-time
+          description: "Timestamp del ping"
+
+    TripTrack:
+      type: object
+      description: "Datos de tracking en tiempo real de un viaje activo"
+      required: [driver, eta_minutes, route_polyline, status]
+      properties:
+        driver:
+          $ref: "#/components/schemas/TripTrackDriver"
+        eta_minutes:
+          type: number
+          format: double
+          description: "ETA estimado en minutos al destino final"
+        route_polyline:
+          $ref: "#/components/schemas/GeoJsonLineString"
+        next_stop:
+          $ref: "#/components/schemas/NextStop"
+        status:
+          type: string
+          enum: [DRIVER_ASSIGNED, EN_ROUTE, ARRIVING, AT_STOP, COMPLETED, CANCELLED]
+          description: "Estado actual del viaje"
+
+    TripTrackDriver:
+      type: object
+      description: "Ubicación actual del conductor en un viaje"
+      required: [latitude, longitude, last_ping_at]
+      properties:
+        latitude:
+          type: number
+          format: double
+          description: "Última latitud conocida"
+        longitude:
+          type: number
+          format: double
+          description: "Última longitud conocida"
+        heading:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 360
+          description: "Dirección actual en grados"
+        speed:
+          type: number
+          format: double
+          description: "Velocidad actual en km/h"
+        last_ping_at:
+          type: string
+          format: date-time
+          description: "Timestamp del último ping"
+
+    GeoJsonLineString:
+      type: object
+      description: "Polilínea de la ruta en formato GeoJSON LineString"
+      required: [type, coordinates]
+      properties:
+        type:
+          type: string
+          const: "LineString"
+        coordinates:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
+              format: double
+            minItems: 2
+            maxItems: 3
+          description: "Array de coordenadas [longitud, latitud] (orden GeoJSON)"
+
+    NextStop:
+      type: object
+      description: "Información de la próxima parada del viaje"
+      required: [name, eta_minutes]
+      properties:
+        name:
+          type: string
+          description: "Nombre de la parada"
+        eta_minutes:
+          type: number
+          format: double
+          description: "ETA estimado a la próxima parada en minutos"
+
+    GeofenceCheckRequest:
+      type: object
+      description: "Coordenadas a verificar contra zonas operativas"
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          description: "Latitud WGS84"
+          example: -2.170998
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          description: "Longitud WGS84"
+          example: -79.922359
+
+    GeofenceCheckResult:
+      type: object
+      description: "Resultado de verificación de punto dentro de zona operativa"
+      required: [inside]
+      properties:
+        inside:
+          type: boolean
+          description: "true si el punto está dentro de una zona operativa"
+        zone_id:
+          type: string
+          format: uuid
+          description: "ID de la zona operativa (null si outside)"
+        zone_name:
+          type: string
+          description: "Nombre de la zona operativa (null si outside)"
+
+    GeofenceEvent:
+      type: object
+      description: "Evento de entrada o salida de una geovalla"
+      required: [driver_id, fence_type, fence_ref_id, event]
+      properties:
+        driver_id:
+          type: string
+          format: uuid
+          description: "ID del conductor"
+        trip_instance_id:
+          type: string
+          format: uuid
+          description: "ID del viaje en curso (si aplica)"
+        fence_type:
+          type: string
+          enum: [PICKUP_ZONE, DROPOFF_ZONE, OPERATING_BOUNDARY, STOP_RADIUS]
+          description: "Tipo de geovalla"
+        fence_ref_id:
+          type: string
+          format: uuid
+          description: "ID de referencia de la geovalla (stop_id, zone_id, etc.)"
+        event:
+          type: string
+          enum: [ENTER, EXIT]
+          description: "Tipo de evento: entrada o salida de la geovalla"
+
+    # ─── Response Wrappers ────────────────────────────────────────
+    NearbyDriversResponse:
+      type: object
+      required: [drivers]
+      properties:
+        drivers:
+          type: array
+          items:
+            $ref: "#/components/schemas/NearbyDriver"
+          description: "Lista de conductores cercanos ordenados por distancia"
+
+    LocationHistoryResponse:
+      type: object
+      required: [points, total]
+      properties:
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocationHistory"
+          description: "Puntos del historial de ubicaciones ordenados por timestamp"
+        total:
+          type: integer
+          description: "Cantidad total de puntos en el rango consultado"
+
+    # ─── WebSocket Message Schemas ────────────────────────────────
+    WsDriverServerMessage:
+      type: object
+      description: |
+        Mensaje enviado por el servidor al conductor vía WebSocket.
+        Puede ser un acknowledgement (ACK) o un comando (COMMAND).
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [ACK, COMMAND]
+          description: "Tipo de mensaje del servidor"
+        ts:
+          type: string
+          format: date-time
+          description: "Timestamp del ACK (presente cuando type=ACK)"
+        command:
+          type: string
+          enum: [SET_INTERVAL, RECONNECT, STOP]
+          description: "Comando a ejecutar (presente cuando type=COMMAND)"
+        payload:
+          type: object
+          description: "Datos adicionales del comando"
+          properties:
+            interval_ms:
+              type: integer
+              description: "Nuevo intervalo de pings en milisegundos (para SET_INTERVAL)"
+              example: 3000
+
+    WsTrackUpdate:
+      type: object
+      description: |
+        Actualización de tracking enviada al pasajero vía WebSocket.
+        Emitida cada 3 s mientras el viaje está activo.
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          description: "Latitud actual del conductor"
+        longitude:
+          type: number
+          format: double
+          description: "Longitud actual del conductor"
+        heading:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 360
+          description: "Dirección actual en grados"
+        speed:
+          type: number
+          format: double
+          description: "Velocidad actual en km/h"
+        eta_minutes:
+          type: number
+          format: double
+          description: "ETA estimado en minutos"
+        next_stop:
+          $ref: "#/components/schemas/NextStop"
+
+    WsTripStatusEvent:
+      type: object
+      description: "Evento de cambio de estado del viaje enviado vía WebSocket"
+      required: [type, status]
+      properties:
+        type:
+          type: string
+          const: "TRIP_STATUS_CHANGED"
+        status:
+          type: string
+          enum: [DRIVER_ASSIGNED, EN_ROUTE, ARRIVING, AT_STOP, COMPLETED, CANCELLED]
+          description: "Nuevo estado del viaje"
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: INVALID_COORDINATES, DRIVER_NOT_FOUND)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/location/..."
+            errors:
+              - field: latitude
+                message: "Debe estar entre -90 y 90"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/location/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/location/..."
+
+    UnprocessableEntity:
+      description: "422 — Entidad no procesable"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNPROCESSABLE_ENTITY
+            title: Datos no procesables
+            status: 422
+            detail: "Los datos son sintácticamente correctos pero semánticamente inválidos"
+            instance: "/api/v1/location/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/location/..."

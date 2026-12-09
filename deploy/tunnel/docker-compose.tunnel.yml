@@ -1,0 +1,19 @@
+# Túnel rápido de Cloudflare (gratis, sin cuenta ni tarjeta): publica Kong
+# con HTTPS en https://<aleatorio>.trycloudflare.com para probar las apps
+# desde celulares reales mientras esta PC y Docker estén encendidos.
+#
+#   docker compose -f docker-compose.yml -f deploy/tunnel/docker-compose.tunnel.yml up -d tunnel
+#   bash scripts/tunnel-url.sh        # muestra la dirección actual
+#
+# La dirección cambia cada vez que el contenedor se reinicia: en las apps se
+# actualiza con una pulsación larga sobre el logo de la pantalla de ingreso.
+services:
+  tunnel:
+    image: cloudflare/cloudflared:2025.8.1
+    container_name: ruky-tunnel
+    command: tunnel --no-autoupdate --url http://kong:8000
+    depends_on:
+      - kong
+    restart: unless-stopped
+    networks:
+      - app-network

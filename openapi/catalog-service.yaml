@@ -1,0 +1,3723 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Catalog Service API
+  version: 1.0.0
+  description: |
+    Servicio de catálogo de la plataforma Ruky (ride-sharing para Quito, Ecuador).
+    Gestiona rutas, paradas, horarios, vehículos, reglas de precios,
+    zonas operativas, zonas de surge y configuración del sistema.
+    Moneda: USD. Coordenadas: EPSG 4326 (lat/lng).
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3003
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Vehicles
+    description: Lectura de vehículo para conductores, staff y servicios
+  - name: Internal
+    description: Lecturas servicio-a-servicio sin token (no enrutadas por Kong)
+  - name: Routes
+    description: Búsqueda y consulta pública de rutas
+  - name: Stops
+    description: Paradas de una ruta
+  - name: Schedules
+    description: Horarios y disponibilidad de una ruta
+  - name: Categories
+    description: Categorías de servicio
+  - name: Zones
+    description: Zonas operativas públicas
+  - name: AdminRoutes
+    description: Gestión administrativa de rutas
+  - name: AdminVehicles
+    description: Gestión administrativa de vehículos
+  - name: AdminPricing
+    description: Reglas de precios y zonas de surge
+  - name: AdminConfig
+    description: Configuración del sistema (holidays, parámetros, categorías, zonas)
+
+security:
+  - bearerAuth: []
+
+# ════════════════════════════════════════════════════════════════
+# PATHS
+# ════════════════════════════════════════════════════════════════
+paths:
+  # ─── Public: Routes ──────────────────────────────────────────
+  /api/v1/routes:
+    get:
+      operationId: searchRoutes
+      tags: [Routes]
+      security: []
+      summary: Buscar rutas cercanas
+      description: |
+        Devuelve rutas activas que pasan cerca de la ubicación indicada.
+        Filtros opcionales por destino, hora y fecha.
+      parameters:
+        - name: lat
+          in: query
+          required: false
+          schema:
+            type: number
+            format: double
+            example: -0.2201
+          description: Latitud del punto de búsqueda
+        - name: lng
+          in: query
+          required: false
+          schema:
+            type: number
+            format: double
+            example: -78.5123
+          description: Longitud del punto de búsqueda
+        - name: radius_km
+          in: query
+          required: false
+          schema:
+            type: number
+            format: double
+            default: 2
+            example: 3
+          description: Radio de búsqueda en kilómetros
+        - name: destination
+          in: query
+          required: false
+          schema:
+            type: string
+            example: "La Carolina"
+          description: Nombre parcial del destino
+        - name: time
+          in: query
+          required: false
+          schema:
+            type: string
+            format: time
+            example: "07:30"
+          description: Hora deseada de salida (HH:mm)
+        - name: date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+            example: "2026-05-06"
+          description: Fecha de viaje (YYYY-MM-DD)
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+            example: 1
+          description: Número de página
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+            example: 20
+          description: Resultados por página
+      responses:
+        "200":
+          description: Lista paginada de rutas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RouteSummary"
+                  meta:
+                    $ref: "#/components/schemas/PaginationMeta"
+              example:
+                data:
+                  - id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "Centro-Norte Express"
+                    origin_name: "Plaza Grande"
+                    destination_name: "La Carolina"
+                    distance_km: 6.4
+                    estimated_duration_min: 25
+                    category:
+                      id: "cat-001"
+                      name: "Express"
+                      icon: "express"
+                    active: true
+                meta:
+                  total: 5
+                  page: 1
+                  per_page: 20
+                  total_pages: 1
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/routes/nearby:
+    get:
+      operationId: listNearbyRoutes
+      tags: [Routes]
+      security: []
+      summary: Rutas activas cercanas a un punto (app pasajero)
+      description: |
+        Rutas ACTIVE cuya polyline o alguna parada está dentro de `radiusKm` del punto,
+        ordenadas por distancia ascendente (PostGIS `ST_DWithin`/`ST_Distance`).
+      parameters:
+        - { name: lat, in: query, required: true, schema: { type: number, minimum: -90, maximum: 90 } }
+        - { name: lng, in: query, required: true, schema: { type: number, minimum: -180, maximum: 180 } }
+        - { name: radiusKm, in: query, schema: { type: number, minimum: 0.1, maximum: 50, default: 5 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200":
+          description: Rutas cercanas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: "#/components/schemas/PassengerRouteSummary"
+                        - type: object
+                          properties:
+                            distanceMeters: { type: integer, description: "Distancia mínima (polyline o parada) al punto" }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer }
+                      lat: { type: number }
+                      lng: { type: number }
+                      radiusKm: { type: number }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/v1/routes/search:
+    get:
+      operationId: textSearchRoutes
+      tags: [Routes]
+      security: []
+      summary: Búsqueda de texto libre en rutas activas (app pasajero)
+      description: |
+        Coincidencia parcial, insensible a mayúsculas, en nombre, abreviatura, origen,
+        destino, descripción y nombres de paradas. Solo rutas ACTIVE.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 100 } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: perPage, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        "200":
+          description: Resultados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/PassengerRouteSummary" }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer }
+                      page: { type: integer }
+                      perPage: { type: integer }
+                      totalPages: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/v1/routes/{id}:
+    get:
+      operationId: getRouteDetail
+      tags: [Routes]
+      security: []
+      summary: Detalle de una ruta
+      description: |
+        Retorna la información completa de la ruta incluyendo polyline codificada,
+        distancia, duración estimada y las paradas ordenadas (`stops`).
+        Contrato real: ver `PassengerRouteDetail` (camelCase).
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      responses:
+        "200":
+          description: Detalle de la ruta
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteDetail"
+              example:
+                id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                name: "Centro-Norte Express"
+                description: "Ruta expresa del Centro Histórico al Parque La Carolina"
+                origin_name: "Plaza Grande"
+                destination_name: "La Carolina"
+                distance_km: 6.4
+                estimated_duration_min: 25
+                polyline: "~d|cA~pfsM..."
+                waypoints:
+                  - lat: -0.2201
+                    lng: -78.5123
+                  - lat: -0.2089
+                    lng: -78.4987
+                  - lat: -0.1821
+                    lng: -78.4834
+                category:
+                  id: "cat-001"
+                  name: "Express"
+                  icon: "express"
+                active: true
+                created_at: "2026-01-15T10:00:00Z"
+                updated_at: "2026-04-20T14:30:00Z"
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Public: Stops ───────────────────────────────────────────
+  /api/v1/routes/{id}/stops:
+    get:
+      operationId: listRouteStops
+      tags: [Stops]
+      security: []
+      summary: Listar paradas de una ruta
+      description: |
+        Devuelve las paradas de la ruta ordenadas por secuencia ascendente.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      responses:
+        "200":
+          description: Lista de paradas ordenadas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Stop"
+              example:
+                data:
+                  - id: "stop-001"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "Plaza Grande"
+                    address: "García Moreno y Chile, Centro Histórico"
+                    lat: -0.2201
+                    lng: -78.5123
+                    sequence: 1
+                    geofence_radius_m: 100
+                  - id: "stop-002"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "Av. Patria"
+                    address: "Av. Patria y Av. 10 de Agosto"
+                    lat: -0.2089
+                    lng: -78.4987
+                    sequence: 2
+                    geofence_radius_m: 100
+                  - id: "stop-003"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "La Carolina"
+                    address: "Av. Amazonas y Naciones Unidas"
+                    lat: -0.1821
+                    lng: -78.4834
+                    sequence: 3
+                    geofence_radius_m: 100
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Public: Schedules ───────────────────────────────────────
+  /api/v1/routes/{id}/schedules:
+    get:
+      operationId: listRouteSchedules
+      tags: [Schedules]
+      security: []
+      summary: Horarios activos de una ruta (opcional para una fecha)
+      description: |
+        Sin `date`: todos los horarios activos de la ruta.
+        Con `date`: solo los que operan ese día (día de la semana, activos, sin excepción);
+        si `date` es hoy (hora de Quito) se excluyen los que ya partieron.
+        `availableSeats` = capacidad del horario (la ocupación vive en booking/matching).
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+        - name: date
+          in: query
+          required: false
+          schema: { type: string, format: date, example: "2026-05-06" }
+      responses:
+        "200":
+          description: Horarios
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/PassengerSchedule" }
+              example:
+                data:
+                  - id: "5c0e8400-e29b-41d4-a716-446655440001"
+                    scheduleId: "5c0e8400-e29b-41d4-a716-446655440001"
+                    routeId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    dayOfWeek: "WEDNESDAY"
+                    departureTime: "07:30"
+                    arrivalTime: "08:00"
+                    capacity: 4
+                    availableSeats: 4
+                    active: true
+                    date: "2026-05-06"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/schedules/{id}:
+    get:
+      operationId: getSchedule
+      tags: [Schedules]
+      security: []
+      summary: Detalle de un horario (usado por matching-service y pricing-service)
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "200":
+          description: Horario
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  routeId: { type: string, format: uuid }
+                  dayOfWeek: { type: string, enum: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY] }
+                  departureTime: { type: string, example: "07:30" }
+                  arrivalTime: { type: string, example: "08:00" }
+                  capacity: { type: integer }
+                  active: { type: boolean }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─── Public: Availability ────────────────────────────────────
+  /api/v1/routes/{id}/availability:
+    get:
+      operationId: getRouteAvailability
+      tags: [Schedules]
+      security: []
+      summary: Disponibilidad por horario para una fecha
+      description: |
+        Para cada horario activo de la fecha, retorna asientos disponibles
+        y escenarios de tarifa según cantidad de pasajeros.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+        - name: date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+            example: "2026-05-06"
+          description: Fecha de consulta (YYYY-MM-DD)
+      responses:
+        "200":
+          description: Disponibilidad por horario
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ScheduleAvailability"
+              example:
+                data:
+                  - schedule_id: "sched-001"
+                    departure_time: "07:30"
+                    available_seats: 3
+                    fare_scenarios:
+                      - passengers: 4
+                        fare_per_seat: 2.50
+                      - passengers: 3
+                        fare_per_seat: 3.00
+                      - passengers: 2
+                        fare_per_seat: 3.75
+                      - passengers: 1
+                        fare_per_seat: 5.00
+                  - schedule_id: "sched-002"
+                    departure_time: "08:00"
+                    available_seats: 4
+                    fare_scenarios:
+                      - passengers: 4
+                        fare_per_seat: 2.50
+                      - passengers: 3
+                        fare_per_seat: 3.00
+                      - passengers: 2
+                        fare_per_seat: 3.75
+                      - passengers: 1
+                        fare_per_seat: 5.00
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Public: Service Categories ──────────────────────────────
+  /api/v1/service-categories:
+    get:
+      operationId: listServiceCategories
+      tags: [Categories]
+      security: []
+      summary: Categorías de servicio activas
+      description: |
+        Devuelve las categorías de servicio habilitadas (Express, Económico, etc.).
+      responses:
+        "200":
+          description: Lista de categorías activas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ServiceCategory"
+              example:
+                data:
+                  - id: "cat-001"
+                    name: "Express"
+                    description: "Servicio rápido con paradas limitadas"
+                    icon: "express"
+                    active: true
+                  - id: "cat-002"
+                    name: "Económico"
+                    description: "Servicio con más paradas a menor costo"
+                    icon: "economy"
+                    active: true
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Public: Operating Zones ─────────────────────────────────
+  /api/v1/operating-zones:
+    get:
+      operationId: listOperatingZones
+      tags: [Zones]
+      security: []
+      summary: Zonas operativas activas
+      description: |
+        Devuelve los polígonos de las zonas donde opera Ruky.
+      responses:
+        "200":
+          description: Lista de zonas operativas activas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OperatingZone"
+              example:
+                data:
+                  - id: "oz-001"
+                    name: "Quito Norte"
+                    polygon:
+                      - lat: -0.1500
+                        lng: -78.5200
+                      - lat: -0.1500
+                        lng: -78.4500
+                      - lat: -0.2000
+                        lng: -78.4500
+                      - lat: -0.2000
+                        lng: -78.5200
+                    active: true
+                  - id: "oz-002"
+                    name: "Quito Centro"
+                    polygon:
+                      - lat: -0.2000
+                        lng: -78.5300
+                      - lat: -0.2000
+                        lng: -78.4800
+                      - lat: -0.2400
+                        lng: -78.4800
+                      - lat: -0.2400
+                        lng: -78.5300
+                    active: true
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Routes ───────────────────────────────────────────
+  /api/v1/admin/routes:
+    post:
+      operationId: createRoute
+      tags: [AdminRoutes]
+      summary: Crear ruta
+      description: |
+        Crea una nueva ruta. El sistema invoca Mapbox Directions con los waypoints
+        proporcionados para generar el polyline optimizado.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRouteRequest"
+            example:
+              name: "Centro-Norte Express"
+              description: "Ruta expresa del Centro Histórico al Parque La Carolina"
+              origin_name: "Plaza Grande"
+              destination_name: "La Carolina"
+              category_id: "cat-001"
+              waypoints:
+                - lat: -0.2201
+                  lng: -78.5123
+                - lat: -0.2089
+                  lng: -78.4987
+                - lat: -0.1821
+                  lng: -78.4834
+      responses:
+        "201":
+          description: Ruta creada exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteDetail"
+              example:
+                id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                name: "Centro-Norte Express"
+                description: "Ruta expresa del Centro Histórico al Parque La Carolina"
+                origin_name: "Plaza Grande"
+                destination_name: "La Carolina"
+                distance_km: 6.4
+                estimated_duration_min: 25
+                polyline: "~d|cA~pfsM..."
+                waypoints:
+                  - lat: -0.2201
+                    lng: -78.5123
+                  - lat: -0.2089
+                    lng: -78.4987
+                  - lat: -0.1821
+                    lng: -78.4834
+                category:
+                  id: "cat-001"
+                  name: "Express"
+                  icon: "express"
+                active: true
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/routes/{id}:
+    put:
+      operationId: updateRoute
+      tags: [AdminRoutes]
+      summary: Actualizar ruta
+      description: |
+        Actualiza nombre, descripción o estado activo de una ruta.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRouteRequest"
+            example:
+              name: "Centro-Norte Express Plus"
+              description: "Ruta expresa mejorada del Centro Histórico al Parque La Carolina"
+              active: true
+      responses:
+        "200":
+          description: Ruta actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteDetail"
+              example:
+                id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                name: "Centro-Norte Express Plus"
+                description: "Ruta expresa mejorada del Centro Histórico al Parque La Carolina"
+                origin_name: "Plaza Grande"
+                destination_name: "La Carolina"
+                distance_km: 6.4
+                estimated_duration_min: 25
+                polyline: "~d|cA~pfsM..."
+                waypoints:
+                  - lat: -0.2201
+                    lng: -78.5123
+                  - lat: -0.2089
+                    lng: -78.4987
+                  - lat: -0.1821
+                    lng: -78.4834
+                category:
+                  id: "cat-001"
+                  name: "Express"
+                  icon: "express"
+                active: true
+                created_at: "2026-01-15T10:00:00Z"
+                updated_at: "2026-05-06T11:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    delete:
+      operationId: deleteRoute
+      tags: [AdminRoutes]
+      summary: Eliminar ruta (soft delete)
+      description: |
+        Marca la ruta como eliminada (soft delete). No borra datos físicamente.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      responses:
+        "204":
+          description: Ruta eliminada exitosamente
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/routes/{id}/polyline:
+    put:
+      operationId: updateRoutePolyline
+      tags: [AdminRoutes]
+      summary: Actualizar polyline de una ruta
+      description: |
+        Recalcula el polyline de la ruta con nuevos waypoints invocando Mapbox Directions.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePolylineRequest"
+            example:
+              waypoints:
+                - lat: -0.2201
+                  lng: -78.5123
+                - lat: -0.2100
+                  lng: -78.5050
+                - lat: -0.2089
+                  lng: -78.4987
+                - lat: -0.1821
+                  lng: -78.4834
+      responses:
+        "200":
+          description: Polyline actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteDetail"
+              example:
+                id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                name: "Centro-Norte Express"
+                description: "Ruta expresa del Centro Histórico al Parque La Carolina"
+                origin_name: "Plaza Grande"
+                destination_name: "La Carolina"
+                distance_km: 7.1
+                estimated_duration_min: 28
+                polyline: "~d|cA~pfsM_updated_..."
+                waypoints:
+                  - lat: -0.2201
+                    lng: -78.5123
+                  - lat: -0.2100
+                    lng: -78.5050
+                  - lat: -0.2089
+                    lng: -78.4987
+                  - lat: -0.1821
+                    lng: -78.4834
+                category:
+                  id: "cat-001"
+                  name: "Express"
+                  icon: "express"
+                active: true
+                created_at: "2026-01-15T10:00:00Z"
+                updated_at: "2026-05-06T12:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Stops ────────────────────────────────────────────
+  /api/v1/admin/routes/{id}/stops:
+    post:
+      operationId: bulkCreateStops
+      tags: [AdminRoutes]
+      summary: Crear paradas en lote
+      description: |
+        Crea múltiples paradas para una ruta en una sola operación.
+        Cada parada debe estar a máximo 200 m del polyline (STOP_OUT_OF_RANGE).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [stops]
+              properties:
+                stops:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/CreateStopRequest"
+            example:
+              stops:
+                - name: "Plaza Grande"
+                  address: "García Moreno y Chile, Centro Histórico"
+                  lat: -0.2201
+                  lng: -78.5123
+                  sequence: 1
+                  geofence_radius_m: 100
+                - name: "Av. Patria"
+                  address: "Av. Patria y Av. 10 de Agosto"
+                  lat: -0.2089
+                  lng: -78.4987
+                  sequence: 2
+                  geofence_radius_m: 100
+                - name: "La Carolina"
+                  address: "Av. Amazonas y Naciones Unidas"
+                  lat: -0.1821
+                  lng: -78.4834
+                  sequence: 3
+                  geofence_radius_m: 100
+      responses:
+        "201":
+          description: Paradas creadas exitosamente
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Stop"
+              example:
+                data:
+                  - id: "stop-001"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "Plaza Grande"
+                    address: "García Moreno y Chile, Centro Histórico"
+                    lat: -0.2201
+                    lng: -78.5123
+                    sequence: 1
+                    geofence_radius_m: 100
+                  - id: "stop-002"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "Av. Patria"
+                    address: "Av. Patria y Av. 10 de Agosto"
+                    lat: -0.2089
+                    lng: -78.4987
+                    sequence: 2
+                    geofence_radius_m: 100
+                  - id: "stop-003"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    name: "La Carolina"
+                    address: "Av. Amazonas y Naciones Unidas"
+                    lat: -0.1821
+                    lng: -78.4834
+                    sequence: 3
+                    geofence_radius_m: 100
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: Parada fuera de rango u otro error de validación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: STOP_OUT_OF_RANGE
+                title: Parada fuera de rango
+                status: 422
+                detail: "La parada 'Av. Patria' está a 350 m del polyline (máximo 200 m)"
+                instance: "/api/v1/admin/routes/a1b2c3d4-e5f6-7890-abcd-ef1234567890/stops"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/routes/{id}/stops/{stop_id}:
+    put:
+      operationId: updateStop
+      tags: [AdminRoutes]
+      summary: Actualizar parada
+      description: |
+        Actualiza los datos de una parada específica.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+        - $ref: "#/components/parameters/StopId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateStopRequest"
+            example:
+              name: "Av. Patria (estación)"
+              address: "Av. Patria y Av. 10 de Agosto, junto al Trolebús"
+              lat: -0.2090
+              lng: -78.4988
+              sequence: 2
+              geofence_radius_m: 120
+      responses:
+        "200":
+          description: Parada actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Stop"
+              example:
+                id: "stop-002"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                name: "Av. Patria (estación)"
+                address: "Av. Patria y Av. 10 de Agosto, junto al Trolebús"
+                lat: -0.2090
+                lng: -78.4988
+                sequence: 2
+                geofence_radius_m: 120
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    delete:
+      operationId: deleteStop
+      tags: [AdminRoutes]
+      summary: Eliminar parada
+      description: |
+        Elimina una parada de la ruta.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+        - $ref: "#/components/parameters/StopId"
+      responses:
+        "204":
+          description: Parada eliminada exitosamente
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Schedules ────────────────────────────────────────
+  /api/v1/admin/routes/{id}/schedules:
+    post:
+      operationId: bulkCreateSchedules
+      tags: [AdminRoutes]
+      summary: Crear horarios en lote
+      description: |
+        Crea múltiples horarios para una ruta. Valida que no haya conflictos
+        de horario (SCHEDULE_CONFLICT) para el mismo vehículo o conductor.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [schedules]
+              properties:
+                schedules:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/CreateScheduleRequest"
+            example:
+              schedules:
+                - departure_time: "07:30"
+                  day_of_week: [1, 2, 3, 4, 5]
+                  vehicle_id: "veh-001"
+                  driver_id: "drv-001"
+                - departure_time: "08:00"
+                  day_of_week: [1, 2, 3, 4, 5]
+                  vehicle_id: "veh-002"
+                  driver_id: "drv-002"
+      responses:
+        "201":
+          description: Horarios creados exitosamente
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Schedule"
+              example:
+                data:
+                  - id: "sched-001"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    departure_time: "07:30"
+                    day_of_week: [1, 2, 3, 4, 5]
+                    vehicle_id: "veh-001"
+                    driver_id: "drv-001"
+                    active: true
+                  - id: "sched-002"
+                    route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    departure_time: "08:00"
+                    day_of_week: [1, 2, 3, 4, 5]
+                    vehicle_id: "veh-002"
+                    driver_id: "drv-002"
+                    active: true
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: Conflicto de horario u otro error de validación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: SCHEDULE_CONFLICT
+                title: Conflicto de horario
+                status: 422
+                detail: "El vehículo veh-001 ya tiene un horario a las 07:30 en otra ruta"
+                instance: "/api/v1/admin/routes/a1b2c3d4-e5f6-7890-abcd-ef1234567890/schedules"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/schedules/{id}:
+    put:
+      operationId: updateSchedule
+      tags: [AdminRoutes]
+      summary: Actualizar horario
+      description: |
+        Actualiza un horario existente.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateScheduleRequest"
+            example:
+              departure_time: "07:45"
+              day_of_week: [1, 2, 3, 4, 5]
+              vehicle_id: "veh-001"
+              driver_id: "drv-003"
+              active: true
+      responses:
+        "200":
+          description: Horario actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+              example:
+                id: "sched-001"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                departure_time: "07:45"
+                day_of_week: [1, 2, 3, 4, 5]
+                vehicle_id: "veh-001"
+                driver_id: "drv-003"
+                active: true
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    delete:
+      operationId: deactivateSchedule
+      tags: [AdminRoutes]
+      summary: Desactivar horario
+      description: |
+        Marca el horario como inactivo (soft delete).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "204":
+          description: Horario desactivado exitosamente
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Vehicles ─────────────────────────────────────────
+  /api/v1/admin/vehicles:
+    get:
+      operationId: listVehicles
+      tags: [AdminVehicles]
+      summary: Listar vehículos (paginado)
+      description: |
+        Devuelve la lista paginada de vehículos con filtros opcionales.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, inactive, maintenance]
+            example: "active"
+          description: Filtrar por estado del vehículo
+        - name: category_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+            example: "cat-001"
+          description: Filtrar por categoría de servicio
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+            example: 1
+          description: Número de página
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+            example: 20
+          description: Resultados por página
+      responses:
+        "200":
+          description: Lista paginada de vehículos
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Vehicle"
+                  meta:
+                    $ref: "#/components/schemas/PaginationMeta"
+              example:
+                data:
+                  - id: "veh-001"
+                    plate: "PBA-1234"
+                    brand: "Toyota"
+                    model: "Corolla"
+                    color: "Blanco"
+                    year: 2022
+                    capacity: 4
+                    category_id: "cat-001"
+                    owner_driver_id: "drv-001"
+                    status: "active"
+                    created_at: "2026-02-01T10:00:00Z"
+                    updated_at: "2026-04-15T09:00:00Z"
+                meta:
+                  total: 25
+                  page: 1
+                  per_page: 20
+                  total_pages: 2
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    post:
+      operationId: createVehicle
+      tags: [AdminVehicles]
+      summary: Crear vehículo
+      description: |
+        Registra un nuevo vehículo en el sistema.
+        La placa debe ser única (PLATE_ALREADY_EXISTS).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateVehicleRequest"
+            example:
+              plate: "PBA-1234"
+              brand: "Toyota"
+              model: "Corolla"
+              color: "Blanco"
+              year: 2022
+              capacity: 4
+              category_id: "cat-001"
+              owner_driver_id: "drv-001"
+      responses:
+        "201":
+          description: Vehículo creado exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Vehicle"
+              example:
+                id: "veh-001"
+                plate: "PBA-1234"
+                brand: "Toyota"
+                model: "Corolla"
+                color: "Blanco"
+                year: 2022
+                capacity: 4
+                category_id: "cat-001"
+                owner_driver_id: "drv-001"
+                status: "active"
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Placa ya registrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PLATE_ALREADY_EXISTS
+                title: Placa ya registrada
+                status: 409
+                detail: "La placa PBA-1234 ya está registrada en el sistema"
+                instance: "/api/v1/admin/vehicles"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/vehicles/{id}:
+    put:
+      operationId: updateVehicle
+      tags: [AdminVehicles]
+      summary: Actualizar vehículo
+      description: |
+        Actualiza los datos de un vehículo.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/VehicleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateVehicleRequest"
+            example:
+              color: "Gris"
+              capacity: 4
+              status: "active"
+              category_id: "cat-001"
+      responses:
+        "200":
+          description: Vehículo actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Vehicle"
+              example:
+                id: "veh-001"
+                plate: "PBA-1234"
+                brand: "Toyota"
+                model: "Corolla"
+                color: "Gris"
+                year: 2022
+                capacity: 4
+                category_id: "cat-001"
+                owner_driver_id: "drv-001"
+                status: "active"
+                created_at: "2026-02-01T10:00:00Z"
+                updated_at: "2026-05-06T11:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Placa ya registrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PLATE_ALREADY_EXISTS
+                title: Placa ya registrada
+                status: 409
+                detail: "La placa PBA-5678 ya está registrada en el sistema"
+                instance: "/api/v1/admin/vehicles/veh-001"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Pricing Rules ────────────────────────────────────
+  /api/v1/admin/pricing-rules:
+    post:
+      operationId: createPricingRule
+      tags: [AdminPricing]
+      summary: Crear regla de precios
+      description: |
+        Crea una regla de precios para una ruta. No debe solaparse con reglas
+        vigentes de la misma ruta (PRICING_RULE_OVERLAP).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePricingRuleRequest"
+            example:
+              route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+              base_fare: 2.50
+              per_km_fee: 0.25
+              multiplier_4pax: 1.0
+              multiplier_3pax: 1.2
+              multiplier_2pax: 1.5
+              multiplier_1pax: 2.0
+              peak_hours:
+                - start: "07:00"
+                  end: "09:00"
+                  multiplier: 1.3
+                - start: "17:00"
+                  end: "19:00"
+                  multiplier: 1.3
+              holiday_multiplier: 1.5
+              valid_from: "2026-05-01"
+      responses:
+        "201":
+          description: Regla de precios creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PricingRule"
+              example:
+                id: "pr-001"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                base_fare: 2.50
+                per_km_fee: 0.25
+                multiplier_4pax: 1.0
+                multiplier_3pax: 1.2
+                multiplier_2pax: 1.5
+                multiplier_1pax: 2.0
+                peak_hours:
+                  - start: "07:00"
+                    end: "09:00"
+                    multiplier: 1.3
+                  - start: "17:00"
+                    end: "19:00"
+                    multiplier: 1.3
+                holiday_multiplier: 1.5
+                valid_from: "2026-05-01"
+                valid_to: null
+                version: 1
+                created_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: Solapamiento de regla u otro error de validación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PRICING_RULE_OVERLAP
+                title: Solapamiento de regla de precios
+                status: 422
+                detail: "Ya existe una regla vigente para esta ruta desde 2026-04-01"
+                instance: "/api/v1/admin/pricing-rules"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/pricing-rules/{id}:
+    put:
+      operationId: updatePricingRule
+      tags: [AdminPricing]
+      summary: Versionar regla de precios
+      description: |
+        Finaliza la regla actual (establece valid_to) y crea una nueva versión
+        con los nuevos valores. Mantiene historial de versiones.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/PricingRuleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePricingRuleRequest"
+            example:
+              route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+              base_fare: 2.75
+              per_km_fee: 0.28
+              multiplier_4pax: 1.0
+              multiplier_3pax: 1.2
+              multiplier_2pax: 1.5
+              multiplier_1pax: 2.0
+              peak_hours:
+                - start: "07:00"
+                  end: "09:00"
+                  multiplier: 1.4
+                - start: "17:00"
+                  end: "19:00"
+                  multiplier: 1.4
+              holiday_multiplier: 1.5
+              valid_from: "2026-06-01"
+      responses:
+        "200":
+          description: Nueva versión de la regla creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PricingRule"
+              example:
+                id: "pr-002"
+                route_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                base_fare: 2.75
+                per_km_fee: 0.28
+                multiplier_4pax: 1.0
+                multiplier_3pax: 1.2
+                multiplier_2pax: 1.5
+                multiplier_1pax: 2.0
+                peak_hours:
+                  - start: "07:00"
+                    end: "09:00"
+                    multiplier: 1.4
+                  - start: "17:00"
+                    end: "19:00"
+                    multiplier: 1.4
+                holiday_multiplier: 1.5
+                valid_from: "2026-06-01"
+                valid_to: null
+                version: 2
+                created_at: "2026-05-06T14:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Service Categories ───────────────────────────────
+  /api/v1/admin/service-categories:
+    post:
+      operationId: createServiceCategory
+      tags: [AdminConfig]
+      summary: Crear categoría de servicio
+      description: |
+        Crea una nueva categoría de servicio (Express, Económico, etc.).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceCategoryRequest"
+            example:
+              name: "Premium"
+              description: "Servicio premium con vehículos de gama alta"
+              icon: "premium"
+      responses:
+        "201":
+          description: Categoría creada exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceCategory"
+              example:
+                id: "cat-003"
+                name: "Premium"
+                description: "Servicio premium con vehículos de gama alta"
+                icon: "premium"
+                active: true
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/service-categories/{id}:
+    put:
+      operationId: updateServiceCategory
+      tags: [AdminConfig]
+      summary: Actualizar categoría de servicio
+      description: |
+        Actualiza una categoría de servicio existente.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/ServiceCategoryId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateServiceCategoryRequest"
+            example:
+              name: "Premium Plus"
+              description: "Servicio premium con vehículos SUV de gama alta"
+              icon: "premium-plus"
+              active: true
+      responses:
+        "200":
+          description: Categoría actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceCategory"
+              example:
+                id: "cat-003"
+                name: "Premium Plus"
+                description: "Servicio premium con vehículos SUV de gama alta"
+                icon: "premium-plus"
+                active: true
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Surge Zones ──────────────────────────────────────
+  /api/v1/admin/surge-zones:
+    post:
+      operationId: createSurgeZone
+      tags: [AdminPricing]
+      summary: Crear zona de surge
+      description: |
+        Crea una zona de surge pricing con polígono, multiplicador y horario.
+        El polígono debe ser válido (ZONE_INVALID_POLYGON).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSurgeZoneRequest"
+            example:
+              name: "Centro Histórico Peak"
+              polygon:
+                - lat: -0.2150
+                  lng: -78.5200
+                - lat: -0.2150
+                  lng: -78.5050
+                - lat: -0.2250
+                  lng: -78.5050
+                - lat: -0.2250
+                  lng: -78.5200
+              multiplier: 1.5
+              active_from: "07:00"
+              active_to: "09:00"
+              days_of_week: [1, 2, 3, 4, 5]
+      responses:
+        "201":
+          description: Zona de surge creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SurgeZone"
+              example:
+                id: "sz-001"
+                name: "Centro Histórico Peak"
+                polygon:
+                  - lat: -0.2150
+                    lng: -78.5200
+                  - lat: -0.2150
+                    lng: -78.5050
+                  - lat: -0.2250
+                    lng: -78.5050
+                  - lat: -0.2250
+                    lng: -78.5200
+                multiplier: 1.5
+                active_from: "07:00"
+                active_to: "09:00"
+                days_of_week: [1, 2, 3, 4, 5]
+                active: true
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: Polígono inválido u otro error de validación
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ZONE_INVALID_POLYGON
+                title: Polígono inválido
+                status: 422
+                detail: "El polígono debe tener al menos 3 vértices y no auto-intersectarse"
+                instance: "/api/v1/admin/surge-zones"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/surge-zones/{id}:
+    put:
+      operationId: updateSurgeZone
+      tags: [AdminPricing]
+      summary: Actualizar zona de surge
+      description: |
+        Actualiza una zona de surge existente.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/SurgeZoneId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSurgeZoneRequest"
+            example:
+              name: "Centro Histórico Peak Extended"
+              multiplier: 1.6
+              active_from: "06:30"
+              active_to: "09:30"
+              days_of_week: [1, 2, 3, 4, 5]
+              active: true
+      responses:
+        "200":
+          description: Zona de surge actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SurgeZone"
+              example:
+                id: "sz-001"
+                name: "Centro Histórico Peak Extended"
+                polygon:
+                  - lat: -0.2150
+                    lng: -78.5200
+                  - lat: -0.2150
+                    lng: -78.5050
+                  - lat: -0.2250
+                    lng: -78.5050
+                  - lat: -0.2250
+                    lng: -78.5200
+                multiplier: 1.6
+                active_from: "06:30"
+                active_to: "09:30"
+                days_of_week: [1, 2, 3, 4, 5]
+                active: true
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T15:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Operating Zones ──────────────────────────────────
+  /api/v1/admin/operating-zones:
+    post:
+      operationId: createOperatingZone
+      tags: [AdminConfig]
+      summary: Crear zona operativa
+      description: |
+        Crea una nueva zona operativa donde Ruky prestará servicio.
+        El polígono debe ser válido (ZONE_INVALID_POLYGON).
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOperatingZoneRequest"
+            example:
+              name: "Valle de los Chillos"
+              polygon:
+                - lat: -0.2900
+                  lng: -78.4800
+                - lat: -0.2900
+                  lng: -78.4200
+                - lat: -0.3300
+                  lng: -78.4200
+                - lat: -0.3300
+                  lng: -78.4800
+      responses:
+        "201":
+          description: Zona operativa creada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatingZone"
+              example:
+                id: "oz-003"
+                name: "Valle de los Chillos"
+                polygon:
+                  - lat: -0.2900
+                    lng: -78.4800
+                  - lat: -0.2900
+                    lng: -78.4200
+                  - lat: -0.3300
+                    lng: -78.4200
+                  - lat: -0.3300
+                    lng: -78.4800
+                active: true
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: Polígono inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ZONE_INVALID_POLYGON
+                title: Polígono inválido
+                status: 422
+                detail: "El polígono debe tener al menos 3 vértices y no auto-intersectarse"
+                instance: "/api/v1/admin/operating-zones"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/operating-zones/{id}:
+    put:
+      operationId: updateOperatingZone
+      tags: [AdminConfig]
+      summary: Actualizar zona operativa
+      description: |
+        Actualiza una zona operativa existente.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/OperatingZoneId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOperatingZoneRequest"
+            example:
+              name: "Valle de los Chillos Ampliado"
+              polygon:
+                - lat: -0.2800
+                  lng: -78.4900
+                - lat: -0.2800
+                  lng: -78.4100
+                - lat: -0.3400
+                  lng: -78.4100
+                - lat: -0.3400
+                  lng: -78.4900
+              active: true
+      responses:
+        "200":
+          description: Zona operativa actualizada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatingZone"
+              example:
+                id: "oz-003"
+                name: "Valle de los Chillos Ampliado"
+                polygon:
+                  - lat: -0.2800
+                    lng: -78.4900
+                  - lat: -0.2800
+                    lng: -78.4100
+                  - lat: -0.3400
+                    lng: -78.4100
+                  - lat: -0.3400
+                    lng: -78.4900
+                active: true
+                created_at: "2026-05-06T10:00:00Z"
+                updated_at: "2026-05-06T16:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: Holidays ─────────────────────────────────────────
+  /api/v1/admin/holidays:
+    get:
+      operationId: listHolidays
+      tags: [AdminConfig]
+      summary: Listar feriados
+      description: |
+        Devuelve la lista de feriados registrados en el sistema.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+            example: 1
+          description: Número de página
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+            example: 20
+          description: Resultados por página
+      responses:
+        "200":
+          description: Lista paginada de feriados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Holiday"
+                  meta:
+                    $ref: "#/components/schemas/PaginationMeta"
+              example:
+                data:
+                  - id: "hol-001"
+                    date: "2026-05-24"
+                    name: "Batalla de Pichincha"
+                    country: "EC"
+                  - id: "hol-002"
+                    date: "2026-08-10"
+                    name: "Primer Grito de Independencia"
+                    country: "EC"
+                  - id: "hol-003"
+                    date: "2026-12-25"
+                    name: "Navidad"
+                    country: "EC"
+                meta:
+                  total: 12
+                  page: 1
+                  per_page: 20
+                  total_pages: 1
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+    post:
+      operationId: createHoliday
+      tags: [AdminConfig]
+      summary: Crear feriado
+      description: |
+        Registra un nuevo feriado en el sistema. Se usa para aplicar
+        holiday_multiplier en reglas de precios.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateHolidayRequest"
+            example:
+              date: "2026-11-02"
+              name: "Día de los Difuntos"
+              country: "EC"
+      responses:
+        "201":
+          description: Feriado creado exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Holiday"
+              example:
+                id: "hol-004"
+                date: "2026-11-02"
+                name: "Día de los Difuntos"
+                country: "EC"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/holidays/{id}:
+    delete:
+      operationId: deleteHoliday
+      tags: [AdminConfig]
+      summary: Eliminar feriado
+      description: |
+        Elimina un feriado del sistema.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/HolidayId"
+      responses:
+        "204":
+          description: Feriado eliminado exitosamente
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Admin: System Parameters ────────────────────────────────
+  /api/v1/admin/system-parameters:
+    get:
+      operationId: listSystemParameters
+      tags: [AdminConfig]
+      summary: Listar parámetros del sistema
+      description: |
+        Devuelve todos los parámetros de configuración del sistema.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      responses:
+        "200":
+          description: Lista de parámetros del sistema
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SystemParameter"
+              example:
+                data:
+                  - key: "max_booking_advance_days"
+                    value: "7"
+                    description: "Máximo de días de anticipación para reservar"
+                    updated_at: "2026-03-01T10:00:00Z"
+                  - key: "cancellation_window_minutes"
+                    value: "30"
+                    description: "Ventana en minutos para cancelar sin penalización"
+                    updated_at: "2026-03-01T10:00:00Z"
+                  - key: "min_driver_rating"
+                    value: "4.0"
+                    description: "Rating mínimo para que un conductor pueda operar"
+                    updated_at: "2026-04-15T14:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/admin/system-parameters/{key}:
+    patch:
+      operationId: updateSystemParameter
+      tags: [AdminConfig]
+      summary: Actualizar parámetro del sistema
+      description: |
+        Actualiza el valor de un parámetro del sistema.
+        Requiere rol ADMIN o SUPER_ADMIN.
+      parameters:
+        - $ref: "#/components/parameters/ParameterKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSystemParameterRequest"
+            example:
+              value: "14"
+      responses:
+        "200":
+          description: Parámetro actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemParameter"
+              example:
+                key: "max_booking_advance_days"
+                value: "14"
+                description: "Máximo de días de anticipación para reservar"
+                updated_at: "2026-05-06T10:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Parámetro no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: PARAMETER_NOT_FOUND
+                title: Parámetro no encontrado
+                status: 404
+                detail: "El parámetro 'nonexistent_key' no existe en el sistema"
+                instance: "/api/v1/admin/system-parameters/nonexistent_key"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+# ════════════════════════════════════════════════════════════════
+# COMPONENTS
+# ════════════════════════════════════════════════════════════════
+  # ─── Vehicles (driver / staff / service read) ────────────────
+  /api/v1/internal/system-parameters/{key}:
+    get:
+      operationId: internalGetSystemParameter
+      tags: [Internal]
+      summary: Valor de un parámetro del sistema (red interna, sin token; Kong no lo enruta)
+      description: |
+        Lo usa dispatch-service para `DISPATCH_SEARCH_WINDOW_MINUTES` (caché 1 min). Los
+        parámetros numéricos se validan al editarlos en el panel (p. ej. este: entero 1–30).
+      parameters:
+        - { name: key, in: path, required: true, schema: { type: string, example: DISPATCH_SEARCH_WINDOW_MINUTES } }
+      responses:
+        "200":
+          description: Parámetro
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key: { type: string }
+                  value: { type: string, example: "5" }
+                  updatedAt: { type: string, format: date-time }
+        "404": { description: PARAMETER_NOT_FOUND }
+
+  /api/v1/vehicles/me:
+    get:
+      tags: [Vehicles]
+      summary: Vehículo asignado al conductor autenticado
+      description: Requiere rol DRIVER. Devuelve el vehículo ACTIVE del conductor (o el más reciente no retirado).
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Vehículo del conductor
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverVehicle" }
+        "401": { description: No autenticado }
+        "403": { description: Rol no permitido }
+        "404": { description: VEHICLE_NOT_FOUND — el conductor no tiene vehículo }
+
+  /api/v1/vehicles/by-driver/{driverId}:
+    get:
+      tags: [Vehicles]
+      summary: Vehículo asignado a un conductor
+      description: Requiere rol ADMIN, SUPER_ADMIN, SUPPORT o SERVICE.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: driverId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Vehículo del conductor
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DriverVehicle" }
+        "401": { description: No autenticado }
+        "403": { description: Rol no permitido }
+        "404": { description: VEHICLE_NOT_FOUND }
+
+  # ─── Internal (service-to-service, NOT routed by Kong) ───────
+  /api/v1/internal/routes/{routeId}/pricing-rule:
+    get:
+      tags: [Internal]
+      summary: Regla de tarifa compartida vigente (pricing-service)
+      description: |
+        Sin token (red interna; Kong no enruta /api/v1/internal). Resuelve la regla
+        ACTIVE SHARED válida en la fecha (hora de Quito) con prioridad
+        ruta → categoría de la ruta → global. La ruta debe estar ACTIVE.
+        peakHours NULL en BD → ventanas por defecto 07:00-09:00 y 17:00-19:00 ×1.25.
+        platformPct NULL → parámetro de sistema platform_fee_percentage / 100.
+      security: []
+      parameters:
+        - { name: routeId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        "200":
+          description: Regla vigente (decimales como string)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InternalSharedPricingRule" }
+        "404": { description: ROUTE_NOT_FOUND | ROUTE_NOT_AVAILABLE | NO_PRICING_RULE }
+
+  /api/v1/internal/pricing-rules/private:
+    get:
+      tags: [Internal]
+      summary: Regla de tarifa privada vigente (pricing-service)
+      description: Sin token. Regla ACTIVE PRIVATE de la categoría, o la global PRIVATE. La categoría debe existir y estar activa.
+      security: []
+      parameters:
+        - { name: categoryId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: zoneId, in: query, required: false, schema: { type: string, format: uuid } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        "200":
+          description: Regla vigente
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  ruleKey: { type: string }
+                  version: { type: integer }
+                  categoryId: { type: [string, "null"], format: uuid }
+                  currency: { type: string }
+                  baseFare: { type: string }
+                  perKm: { type: string }
+                  perMin: { type: string }
+                  minFare: { type: string }
+                  categoryMultiplier: { type: string, description: "Multiplicador de categoría de la regla (default 1)" }
+                  nightSurchargePct: { type: string, description: "Recargo nocturno 22:00–06:00 (America/Guayaquil) como fracción de la tarifa (0.25 = 25%)" }
+                  airportFee: { type: string, description: "Recargo fijo (USD) si origen o destino está en un aeropuerto" }
+                  airportZones:
+                    type: array
+                    description: "Parámetro AIRPORT_ZONES (default: UIO, radio 2.5 km)"
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        lat: { type: number }
+                        lng: { type: number }
+                        radiusKm: { type: number }
+                  surgeCap: { type: string, description: "Parámetro SURGE_MAX_MULTIPLIER (default 3.00)" }
+                  platformPct: { type: [string, "null"] }
+                  validFrom: { type: string, format: date-time }
+                  validTo: { type: [string, "null"], format: date-time }
+        "404": { description: CATEGORY_NOT_FOUND | NO_PRICING_RULE }
+
+  /api/v1/internal/holidays/check:
+    get:
+      tags: [Internal]
+      summary: ¿La fecha es feriado? (pricing-service)
+      description: Sin token. Coincidencia exacta o feriado recurrente (mismo mes/día). Solo se modela EC.
+      security: []
+      parameters:
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+        - { name: country, in: query, required: false, schema: { type: string, default: EC } }
+      responses:
+        "200":
+          description: Resultado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  date: { type: string, format: date }
+                  country: { type: string }
+                  isHoliday: { type: boolean }
+                  holiday:
+                    type: [object, "null"]
+                    properties: { id: { type: string }, name: { type: string } }
+
+  /api/v1/internal/zones/operating:
+    get:
+      tags: [Internal]
+      summary: Zonas operativas activas con geometría GeoJSON (pricing-service)
+      security: []
+      responses:
+        "200":
+          description: Zonas
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string, format: uuid }
+                    name: { type: string }
+                    description: { type: [string, "null"] }
+                    active: { type: boolean }
+                    geometry: { type: object, description: "GeoJSON Polygon ([lng, lat])" }
+
+  /api/v1/internal/zones/surge:
+    get:
+      tags: [Internal]
+      summary: Zonas de surge vigentes en un instante (pricing-service)
+      description: Sin token. Evalúa active, día de la semana y franja horaria (hora de Quito, admite franjas que cruzan medianoche).
+      security: []
+      parameters:
+        - { name: at, in: query, required: false, schema: { type: string, format: date-time }, description: "Default: ahora" }
+      responses:
+        "200":
+          description: Zonas vigentes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string, format: uuid }
+                    name: { type: string }
+                    multiplier: { type: string }
+                    startTime: { type: string }
+                    endTime: { type: string }
+                    daysOfWeek: { type: array, items: { type: string } }
+                    expiresAt: { type: string, format: date-time, description: Fin de la franja actual }
+                    geometry: { type: object, description: "GeoJSON Polygon ([lng, lat])" }
+
+  /api/v1/internal/vehicles/available:
+    get:
+      tags: [Internal]
+      summary: Vehículo + conductor elegible para un horario y fecha (matching-service)
+      description: |
+        Sin token. Ruta ACTIVE; horario de la ruta, activo, que opera ese día sin excepción;
+        vehículo ACTIVE con conductor, SOAT/RTM vigentes, capacidad ≥ seats, categoría igual a la
+        de la ruta (o sin categoría), no excluido. Orden: categoría exacta, mayor capacidad, placa.
+        capacity = min(capacidad del vehículo, capacidad del horario).
+      security: []
+      parameters:
+        - { name: routeId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: scheduleId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+        - { name: seats, in: query, required: false, schema: { type: integer, minimum: 1 } }
+        - { name: excludeVehicleIds, in: query, required: false, schema: { type: string }, description: UUIDs separados por coma }
+        - { name: excludeDriverIds, in: query, required: false, schema: { type: string }, description: UUIDs separados por coma }
+      responses:
+        "200":
+          description: Vehículo elegible
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vehicleId: { type: string, format: uuid }
+                  driverId: { type: string, format: uuid }
+                  capacity: { type: integer }
+                  vehicleCapacity: { type: integer }
+                  scheduleCapacity: { type: integer }
+                  plate: { type: string }
+                  brand: { type: string }
+                  model: { type: string }
+                  color: { type: string }
+                  categoryId: { type: [string, "null"], format: uuid }
+                  routeId: { type: string, format: uuid }
+                  scheduleId: { type: string, format: uuid }
+                  date: { type: string, format: date }
+                  departureTime: { type: string, example: "08:00" }
+                  departureAt: { type: string, format: date-time }
+        "404": { description: ROUTE_NOT_AVAILABLE | SCHEDULE_NOT_OPERATING | NO_VEHICLES_AVAILABLE }
+
+components:
+  # ─── Security Schemes ────────────────────────────────────────
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token JWT obtenido del auth-service
+
+  # ─── Parameters ──────────────────────────────────────────────
+  parameters:
+    RouteId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+      description: Identificador único de la ruta
+
+    StopId:
+      name: stop_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "stop-001"
+      description: Identificador único de la parada
+
+    ScheduleId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "sched-001"
+      description: Identificador único del horario
+
+    VehicleId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "veh-001"
+      description: Identificador único del vehículo
+
+    PricingRuleId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "pr-001"
+      description: Identificador único de la regla de precios
+
+    ServiceCategoryId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "cat-001"
+      description: Identificador único de la categoría
+
+    SurgeZoneId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "sz-001"
+      description: Identificador único de la zona de surge
+
+    OperatingZoneId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "oz-001"
+      description: Identificador único de la zona operativa
+
+    HolidayId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: "hol-001"
+      description: Identificador único del feriado
+
+    ParameterKey:
+      name: key
+      in: path
+      required: true
+      schema:
+        type: string
+        example: "max_booking_advance_days"
+      description: Clave del parámetro del sistema
+
+  # ─── Responses ───────────────────────────────────────────────
+  responses:
+    BadRequest:
+      description: Solicitud inválida — error de sintaxis o parámetros faltantes
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: BAD_REQUEST
+            title: Solicitud inválida
+            status: 400
+            detail: "El campo 'name' es obligatorio"
+            instance: "/api/v1/routes"
+            errors:
+              - field: "name"
+                message: "El campo es obligatorio"
+
+    Unauthorized:
+      description: No autenticado — token faltante o expirado
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso faltante o expirado"
+            instance: "/api/v1/admin/routes"
+
+    Forbidden:
+      description: Sin permisos — rol insuficiente (requiere ADMIN o SUPER_ADMIN)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Se requiere rol ADMIN o SUPER_ADMIN para esta operación"
+            instance: "/api/v1/admin/routes"
+
+    NotFound:
+      description: Recurso no encontrado
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: ROUTE_NOT_FOUND
+            title: Recurso no encontrado
+            status: 404
+            detail: "No se encontró la ruta con id a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+            instance: "/api/v1/routes/a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+
+    UnprocessableEntity:
+      description: Error de validación de negocio
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Error de validación
+            status: 422
+            detail: "Los datos proporcionados no cumplen las reglas de negocio"
+            instance: "/api/v1/admin/routes"
+            errors:
+              - field: "waypoints"
+                message: "Se requieren al menos 2 waypoints"
+
+    TooManyRequests:
+      description: Límite de solicitudes excedido
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMIT_EXCEEDED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de 100 solicitudes por minuto"
+            instance: "/api/v1/routes"
+
+  # ─── Schemas ─────────────────────────────────────────────────
+  schemas:
+    DriverVehicle:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vehicleId: { type: string, format: uuid }
+        driverId: { type: string, format: uuid }
+        plate: { type: string }
+        brand: { type: string }
+        model: { type: string }
+        year: { type: integer }
+        color: { type: string }
+        capacity: { type: integer }
+        categoryId: { type: [string, "null"], format: uuid }
+        status: { type: string, enum: [ACTIVE, MAINTENANCE, RETIRED] }
+        photoUrl: { type: [string, "null"] }
+        soatExpiresAt: { type: [string, "null"], format: date }
+        rtmExpiresAt: { type: [string, "null"], format: date }
+
+    InternalSharedPricingRule:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        ruleKey: { type: string }
+        version: { type: integer }
+        scope: { type: string, enum: [ROUTE, CATEGORY, GLOBAL] }
+        routeId: { type: string, format: uuid }
+        currency: { type: string }
+        baseFare: { type: string, example: "1" }
+        perKm: { type: string, example: "0.3" }
+        perStop: { type: string, example: "0.15" }
+        minFare: { type: string, example: "1.5" }
+        holidayMultiplier: { type: string, example: "1.3" }
+        peakHours:
+          type: array
+          items:
+            type: object
+            properties:
+              start: { type: string, example: "07:00" }
+              end: { type: string, example: "09:00" }
+              multiplier: { type: string, example: "1.25" }
+        occupancyMultipliers:
+          type: object
+          description: "Multiplicador por pasajeros esperados (\"4\" = 4 o más); default 2 / 1.5 / 1.2 / 1. No aplica si fixedFarePerSeat está presente."
+          properties:
+            "1": { type: string, example: "2" }
+            "2": { type: string, example: "1.5" }
+            "3": { type: string, example: "1.2" }
+            "4": { type: string, example: "1" }
+        platformPct: { type: [string, "null"], example: "0.15" }
+        validFrom: { type: string, format: date-time }
+        validTo: { type: [string, "null"], format: date-time }
+
+    PassengerRouteSummary:
+      type: object
+      description: "Resumen de ruta (camelCase) devuelto por los listados públicos"
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        shortName: { type: string, nullable: true, maxLength: 10 }
+        originName: { type: string }
+        destinationName: { type: string }
+        distanceKm: { type: number, nullable: true }
+        estimatedDurationMin: { type: integer, nullable: true }
+        pricePerSeat: { type: number, nullable: true, description: "Tarifa referencial por asiento (USD); la tarifa vinculante la cotiza pricing-service" }
+        categoryId: { type: string, format: uuid, nullable: true }
+        categoryName: { type: string, nullable: true }
+        category:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            icon: { type: string, nullable: true }
+        stopsCount: { type: integer }
+        status: { type: string, enum: [ACTIVE, INACTIVE, DRAFT] }
+        active: { type: boolean }
+
+    PassengerStop:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        routeId: { type: string, format: uuid }
+        name: { type: string }
+        sequence: { type: integer }
+        order: { type: integer, description: "Alias de sequence (admin web)" }
+        stopOrder: { type: integer, description: "Alias de sequence (pricing-service)" }
+        lat: { type: number }
+        lng: { type: number }
+        address: { type: string, nullable: true }
+
+    PassengerRouteDetail:
+      allOf:
+        - $ref: "#/components/schemas/PassengerRouteSummary"
+        - type: object
+          properties:
+            description: { type: string, nullable: true }
+            stops:
+              type: array
+              items: { $ref: "#/components/schemas/PassengerStop" }
+            polyline: { type: string, nullable: true }
+            waypoints:
+              type: array
+              items:
+                type: object
+                properties:
+                  lat: { type: number }
+                  lng: { type: number }
+            createdAt: { type: string, format: date-time }
+            updatedAt: { type: string, format: date-time }
+
+    PassengerSchedule:
+      type: object
+      properties:
+        id: { type: string, format: uuid, description: "scheduleId a usar al crear la reserva" }
+        scheduleId: { type: string, format: uuid }
+        routeId: { type: string, format: uuid }
+        dayOfWeek: { type: string }
+        departureTime: { type: string, example: "07:30" }
+        arrivalTime: { type: string, example: "08:00" }
+        capacity: { type: integer }
+        availableSeats: { type: integer }
+        active: { type: boolean }
+        date: { type: string, format: date, description: "Solo si se envió `date`" }
+
+    # ── Coordinates ──────────────────────────────────────────
+    Coordinates:
+      type: object
+      required: [lat, lng]
+      properties:
+        lat:
+          type: number
+          format: double
+          description: Latitud (EPSG 4326)
+          example: -0.2201
+        lng:
+          type: number
+          format: double
+          description: Longitud (EPSG 4326)
+          example: -78.5123
+
+    # ── Pagination ───────────────────────────────────────────
+    PaginationMeta:
+      type: object
+      required: [total, page, per_page, total_pages]
+      properties:
+        total:
+          type: integer
+          description: Total de registros
+          example: 50
+        page:
+          type: integer
+          description: Página actual
+          example: 1
+        per_page:
+          type: integer
+          description: Registros por página
+          example: 20
+        total_pages:
+          type: integer
+          description: Total de páginas
+          example: 3
+
+    PaginatedResponse:
+      type: object
+      required: [data, meta]
+      description: Wrapper genérico para respuestas paginadas
+      properties:
+        data:
+          type: array
+          items: {}
+          description: Lista de recursos
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    # ── Error (RFC 7807) ─────────────────────────────────────
+    Error:
+      type: object
+      required: [type, title, status, detail, instance]
+      description: Estructura de error según RFC 7807 (Problem Details)
+      properties:
+        type:
+          type: string
+          description: Código de error de negocio
+          example: "ROUTE_NOT_FOUND"
+        title:
+          type: string
+          description: Título legible del error
+          example: "Recurso no encontrado"
+        status:
+          type: integer
+          description: Código de estado HTTP
+          example: 404
+        detail:
+          type: string
+          description: Descripción detallada del error
+          example: "No se encontró la ruta con id a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        instance:
+          type: string
+          description: URI de la solicitud que originó el error
+          example: "/api/v1/routes/a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        errors:
+          type: array
+          description: Lista de errores de validación de campos (opcional)
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+                description: Nombre del campo con error
+                example: "name"
+              message:
+                type: string
+                description: Descripción del error en el campo
+                example: "El campo es obligatorio"
+
+    # ── Route Schemas ────────────────────────────────────────
+    Route:
+      type: object
+      required: [id, name, origin_name, destination_name, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identificador único de la ruta
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        name:
+          type: string
+          description: Nombre de la ruta
+          example: "Centro-Norte Express"
+        description:
+          type: string
+          description: Descripción de la ruta
+          example: "Ruta expresa del Centro Histórico al Parque La Carolina"
+        origin_name:
+          type: string
+          description: Nombre del punto de origen
+          example: "Plaza Grande"
+        destination_name:
+          type: string
+          description: Nombre del punto de destino
+          example: "La Carolina"
+        distance_km:
+          type: number
+          format: double
+          description: Distancia total de la ruta en kilómetros
+          example: 6.4
+        estimated_duration_min:
+          type: integer
+          description: Duración estimada en minutos
+          example: 25
+        category:
+          $ref: "#/components/schemas/ServiceCategoryRef"
+        active:
+          type: boolean
+          description: Indica si la ruta está activa
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          description: Fecha de creación
+          example: "2026-01-15T10:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: Fecha de última actualización
+          example: "2026-04-20T14:30:00Z"
+
+    RouteSummary:
+      type: object
+      required: [id, name, origin_name, destination_name, active]
+      description: Resumen de ruta para listados
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        name:
+          type: string
+          example: "Centro-Norte Express"
+        origin_name:
+          type: string
+          example: "Plaza Grande"
+        destination_name:
+          type: string
+          example: "La Carolina"
+        distance_km:
+          type: number
+          format: double
+          example: 6.4
+        estimated_duration_min:
+          type: integer
+          example: 25
+        category:
+          $ref: "#/components/schemas/ServiceCategoryRef"
+        active:
+          type: boolean
+          example: true
+
+    RouteDetail:
+      type: object
+      required: [id, name, origin_name, destination_name, active]
+      description: Detalle completo de una ruta incluyendo polyline y waypoints
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        name:
+          type: string
+          example: "Centro-Norte Express"
+        description:
+          type: string
+          example: "Ruta expresa del Centro Histórico al Parque La Carolina"
+        origin_name:
+          type: string
+          example: "Plaza Grande"
+        destination_name:
+          type: string
+          example: "La Carolina"
+        distance_km:
+          type: number
+          format: double
+          example: 6.4
+        estimated_duration_min:
+          type: integer
+          example: 25
+        polyline:
+          type: string
+          description: Polyline codificada (algoritmo de Google)
+          example: "~d|cA~pfsM..."
+        waypoints:
+          type: array
+          description: Puntos de referencia usados para generar la ruta
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        category:
+          $ref: "#/components/schemas/ServiceCategoryRef"
+        active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-01-15T10:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-04-20T14:30:00Z"
+
+    ServiceCategoryRef:
+      type: object
+      description: Referencia embebida a una categoría de servicio
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "cat-001"
+        name:
+          type: string
+          example: "Express"
+        icon:
+          type: string
+          example: "express"
+
+    CreateRouteRequest:
+      type: object
+      required: [name, origin_name, destination_name, waypoints]
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          description: Nombre de la ruta
+          example: "Centro-Norte Express"
+        description:
+          type: string
+          maxLength: 500
+          description: Descripción de la ruta
+          example: "Ruta expresa del Centro Histórico al Parque La Carolina"
+        origin_name:
+          type: string
+          minLength: 2
+          maxLength: 100
+          description: Nombre del punto de origen
+          example: "Plaza Grande"
+        destination_name:
+          type: string
+          minLength: 2
+          maxLength: 100
+          description: Nombre del punto de destino
+          example: "La Carolina"
+        category_id:
+          type: string
+          format: uuid
+          description: ID de la categoría de servicio
+          example: "cat-001"
+        waypoints:
+          type: array
+          minItems: 2
+          description: Puntos para generar el polyline vía Mapbox
+          items:
+            $ref: "#/components/schemas/Coordinates"
+
+    UpdateRouteRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          example: "Centro-Norte Express Plus"
+        description:
+          type: string
+          maxLength: 500
+          example: "Ruta expresa mejorada del Centro Histórico al Parque La Carolina"
+        active:
+          type: boolean
+          example: true
+
+    UpdatePolylineRequest:
+      type: object
+      required: [waypoints]
+      properties:
+        waypoints:
+          type: array
+          minItems: 2
+          description: Nuevos waypoints para recalcular el polyline
+          items:
+            $ref: "#/components/schemas/Coordinates"
+
+    # ── Stop Schemas ─────────────────────────────────────────
+    Stop:
+      type: object
+      required: [id, route_id, name, lat, lng, sequence]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "stop-001"
+        route_id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        name:
+          type: string
+          description: Nombre de la parada
+          example: "Plaza Grande"
+        address:
+          type: string
+          description: Dirección de la parada
+          example: "García Moreno y Chile, Centro Histórico"
+        lat:
+          type: number
+          format: double
+          description: Latitud de la parada
+          example: -0.2201
+        lng:
+          type: number
+          format: double
+          description: Longitud de la parada
+          example: -78.5123
+        sequence:
+          type: integer
+          minimum: 1
+          description: Orden de la parada en la ruta
+          example: 1
+        geofence_radius_m:
+          type: integer
+          minimum: 10
+          maximum: 500
+          default: 100
+          description: Radio del geofence en metros
+          example: 100
+
+    CreateStopRequest:
+      type: object
+      required: [name, lat, lng, sequence]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+          description: Nombre de la parada
+          example: "Plaza Grande"
+        address:
+          type: string
+          maxLength: 250
+          description: Dirección de la parada
+          example: "García Moreno y Chile, Centro Histórico"
+        lat:
+          type: number
+          format: double
+          description: Latitud
+          example: -0.2201
+        lng:
+          type: number
+          format: double
+          description: Longitud
+          example: -78.5123
+        sequence:
+          type: integer
+          minimum: 1
+          description: Orden en la ruta
+          example: 1
+        geofence_radius_m:
+          type: integer
+          minimum: 10
+          maximum: 500
+          default: 100
+          description: Radio del geofence en metros
+          example: 100
+
+    UpdateStopRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+          example: "Av. Patria (estación)"
+        address:
+          type: string
+          maxLength: 250
+          example: "Av. Patria y Av. 10 de Agosto, junto al Trolebús"
+        lat:
+          type: number
+          format: double
+          example: -0.2090
+        lng:
+          type: number
+          format: double
+          example: -78.4988
+        sequence:
+          type: integer
+          minimum: 1
+          example: 2
+        geofence_radius_m:
+          type: integer
+          minimum: 10
+          maximum: 500
+          example: 120
+
+    # ── Schedule Schemas ─────────────────────────────────────
+    Schedule:
+      type: object
+      required: [id, route_id, departure_time, day_of_week, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "sched-001"
+        route_id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        departure_time:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Hora de salida (HH:mm)
+          example: "07:30"
+        day_of_week:
+          type: array
+          description: "Días de la semana (0=Domingo, 1=Lunes, ..., 6=Sábado)"
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+        vehicle_id:
+          type: string
+          format: uuid
+          description: ID del vehículo asignado
+          example: "veh-001"
+        driver_id:
+          type: string
+          format: uuid
+          description: ID del conductor asignado
+          example: "drv-001"
+        active:
+          type: boolean
+          description: Indica si el horario está activo
+          example: true
+
+    ScheduleAvailability:
+      type: object
+      required: [schedule_id, departure_time, available_seats, fare_scenarios]
+      description: Disponibilidad de un horario con escenarios de tarifa
+      properties:
+        schedule_id:
+          type: string
+          format: uuid
+          example: "sched-001"
+        departure_time:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Hora de salida (HH:mm)
+          example: "07:30"
+        available_seats:
+          type: integer
+          minimum: 0
+          description: Asientos disponibles
+          example: 3
+        fare_scenarios:
+          type: array
+          description: Escenarios de tarifa según cantidad de pasajeros
+          items:
+            $ref: "#/components/schemas/FareScenario"
+
+    FareScenario:
+      type: object
+      required: [passengers, fare_per_seat]
+      description: Tarifa por asiento según la cantidad de pasajeros en el viaje
+      properties:
+        passengers:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Cantidad de pasajeros en este escenario
+          example: 4
+        fare_per_seat:
+          type: number
+          format: double
+          description: Tarifa por asiento en USD
+          example: 2.50
+
+    CreateScheduleRequest:
+      type: object
+      required: [departure_time, day_of_week]
+      properties:
+        departure_time:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Hora de salida (HH:mm)
+          example: "07:30"
+        day_of_week:
+          type: array
+          description: "Días de la semana (0=Domingo ... 6=Sábado)"
+          minItems: 1
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+        vehicle_id:
+          type: string
+          format: uuid
+          description: ID del vehículo asignado
+          example: "veh-001"
+        driver_id:
+          type: string
+          format: uuid
+          description: ID del conductor asignado
+          example: "drv-001"
+
+    UpdateScheduleRequest:
+      type: object
+      properties:
+        departure_time:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          example: "07:45"
+        day_of_week:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+        vehicle_id:
+          type: string
+          format: uuid
+          example: "veh-001"
+        driver_id:
+          type: string
+          format: uuid
+          example: "drv-003"
+        active:
+          type: boolean
+          example: true
+
+    # ── Vehicle Schemas ──────────────────────────────────────
+    Vehicle:
+      type: object
+      required: [id, plate, brand, model, year, capacity, category_id, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "veh-001"
+        plate:
+          type: string
+          description: Placa del vehículo (formato ecuatoriano)
+          example: "PBA-1234"
+        brand:
+          type: string
+          description: Marca del vehículo
+          example: "Toyota"
+        model:
+          type: string
+          description: Modelo del vehículo
+          example: "Corolla"
+        color:
+          type: string
+          description: Color del vehículo
+          example: "Blanco"
+        year:
+          type: integer
+          description: Año de fabricación
+          example: 2022
+        capacity:
+          type: integer
+          minimum: 1
+          description: Capacidad de pasajeros
+          example: 4
+        category_id:
+          type: string
+          format: uuid
+          description: ID de la categoría de servicio
+          example: "cat-001"
+        owner_driver_id:
+          type: string
+          format: uuid
+          description: ID del conductor propietario
+          example: "drv-001"
+        status:
+          type: string
+          enum: [active, inactive, maintenance]
+          description: Estado del vehículo
+          example: "active"
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-02-01T10:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-04-15T09:00:00Z"
+
+    CreateVehicleRequest:
+      type: object
+      required: [plate, brand, model, year, capacity, category_id, owner_driver_id]
+      properties:
+        plate:
+          type: string
+          minLength: 7
+          maxLength: 8
+          description: Placa del vehículo
+          example: "PBA-1234"
+        brand:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Toyota"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 50
+          example: "Corolla"
+        color:
+          type: string
+          maxLength: 30
+          example: "Blanco"
+        year:
+          type: integer
+          minimum: 2000
+          maximum: 2030
+          example: 2022
+        capacity:
+          type: integer
+          minimum: 1
+          maximum: 8
+          example: 4
+        category_id:
+          type: string
+          format: uuid
+          example: "cat-001"
+        owner_driver_id:
+          type: string
+          format: uuid
+          example: "drv-001"
+
+    UpdateVehicleRequest:
+      type: object
+      properties:
+        plate:
+          type: string
+          minLength: 7
+          maxLength: 8
+          example: "PBA-1234"
+        brand:
+          type: string
+          minLength: 2
+          maxLength: 50
+          example: "Toyota"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 50
+          example: "Corolla"
+        color:
+          type: string
+          maxLength: 30
+          example: "Gris"
+        year:
+          type: integer
+          minimum: 2000
+          maximum: 2030
+          example: 2022
+        capacity:
+          type: integer
+          minimum: 1
+          maximum: 8
+          example: 4
+        category_id:
+          type: string
+          format: uuid
+          example: "cat-001"
+        owner_driver_id:
+          type: string
+          format: uuid
+          example: "drv-001"
+        status:
+          type: string
+          enum: [active, inactive, maintenance]
+          example: "active"
+
+    # ── Service Category Schemas ─────────────────────────────
+    ServiceCategory:
+      type: object
+      required: [id, name, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "cat-001"
+        name:
+          type: string
+          description: Nombre de la categoría
+          example: "Express"
+        description:
+          type: string
+          description: Descripción de la categoría
+          example: "Servicio rápido con paradas limitadas"
+        icon:
+          type: string
+          description: Identificador del ícono
+          example: "express"
+        active:
+          type: boolean
+          example: true
+
+    CreateServiceCategoryRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 60
+          example: "Premium"
+        description:
+          type: string
+          maxLength: 250
+          example: "Servicio premium con vehículos de gama alta"
+        icon:
+          type: string
+          maxLength: 60
+          example: "premium"
+
+    UpdateServiceCategoryRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 60
+          example: "Premium Plus"
+        description:
+          type: string
+          maxLength: 250
+          example: "Servicio premium con vehículos SUV de gama alta"
+        icon:
+          type: string
+          maxLength: 60
+          example: "premium-plus"
+        active:
+          type: boolean
+          example: true
+
+    # ── Pricing Rule Schemas ─────────────────────────────────
+    PeakHourWindow:
+      type: object
+      required: [start, end, multiplier]
+      description: Ventana de hora pico con multiplicador
+      properties:
+        start:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Inicio de la hora pico (HH:mm)
+          example: "07:00"
+        end:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Fin de la hora pico (HH:mm)
+          example: "09:00"
+        multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          description: Multiplicador de tarifa en hora pico
+          example: 1.3
+
+    PricingRule:
+      type: object
+      required: [id, route_id, base_fare, per_km_fee, multiplier_4pax, multiplier_3pax, multiplier_2pax, multiplier_1pax, holiday_multiplier, valid_from, version]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "pr-001"
+        route_id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        base_fare:
+          type: number
+          format: double
+          minimum: 0
+          description: Tarifa base en USD
+          example: 2.50
+        per_km_fee:
+          type: number
+          format: double
+          minimum: 0
+          description: Costo adicional por km en USD
+          example: 0.25
+        multiplier_4pax:
+          type: number
+          format: double
+          minimum: 0
+          description: Multiplicador con 4 pasajeros
+          example: 1.0
+        multiplier_3pax:
+          type: number
+          format: double
+          minimum: 0
+          description: Multiplicador con 3 pasajeros
+          example: 1.2
+        multiplier_2pax:
+          type: number
+          format: double
+          minimum: 0
+          description: Multiplicador con 2 pasajeros
+          example: 1.5
+        multiplier_1pax:
+          type: number
+          format: double
+          minimum: 0
+          description: Multiplicador con 1 pasajero
+          example: 2.0
+        peak_hours:
+          type: array
+          description: Ventanas de hora pico
+          items:
+            $ref: "#/components/schemas/PeakHourWindow"
+        holiday_multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          description: Multiplicador en días feriados
+          example: 1.5
+        valid_from:
+          type: string
+          format: date
+          description: Fecha de inicio de vigencia
+          example: "2026-05-01"
+        valid_to:
+          type: string
+          format: date
+          nullable: true
+          description: Fecha de fin de vigencia (null si es la versión actual)
+          example: null
+        version:
+          type: integer
+          minimum: 1
+          description: Número de versión de la regla
+          example: 1
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-05-06T10:00:00Z"
+
+    CreatePricingRuleRequest:
+      type: object
+      required: [route_id, base_fare, per_km_fee, multiplier_4pax, multiplier_3pax, multiplier_2pax, multiplier_1pax, holiday_multiplier, valid_from]
+      properties:
+        route_id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        base_fare:
+          type: number
+          format: double
+          minimum: 0
+          description: Tarifa base en USD
+          example: 2.50
+        per_km_fee:
+          type: number
+          format: double
+          minimum: 0
+          description: Costo adicional por km en USD
+          example: 0.25
+        multiplier_4pax:
+          type: number
+          format: double
+          minimum: 0
+          example: 1.0
+        multiplier_3pax:
+          type: number
+          format: double
+          minimum: 0
+          example: 1.2
+        multiplier_2pax:
+          type: number
+          format: double
+          minimum: 0
+          example: 1.5
+        multiplier_1pax:
+          type: number
+          format: double
+          minimum: 0
+          example: 2.0
+        peak_hours:
+          type: array
+          description: Ventanas de hora pico
+          items:
+            $ref: "#/components/schemas/PeakHourWindow"
+        holiday_multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          example: 1.5
+        valid_from:
+          type: string
+          format: date
+          description: Fecha de inicio de vigencia
+          example: "2026-05-01"
+
+    # ── Surge Zone Schemas ───────────────────────────────────
+    SurgeZone:
+      type: object
+      required: [id, name, polygon, multiplier, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "sz-001"
+        name:
+          type: string
+          description: Nombre de la zona de surge
+          example: "Centro Histórico Peak"
+        polygon:
+          type: array
+          description: Polígono que define la zona (lista de coordenadas)
+          minItems: 3
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          description: Multiplicador de tarifa en la zona
+          example: 1.5
+        active_from:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Hora de inicio de activación (HH:mm)
+          example: "07:00"
+        active_to:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          description: Hora de fin de activación (HH:mm)
+          example: "09:00"
+        days_of_week:
+          type: array
+          description: "Días activos (0=Domingo ... 6=Sábado)"
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+        active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-05-06T10:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-05-06T10:00:00Z"
+
+    CreateSurgeZoneRequest:
+      type: object
+      required: [name, polygon, multiplier]
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          example: "Centro Histórico Peak"
+        polygon:
+          type: array
+          minItems: 3
+          description: Polígono de la zona
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          maximum: 5.0
+          example: 1.5
+        active_from:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          example: "07:00"
+        active_to:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          example: "09:00"
+        days_of_week:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+
+    UpdateSurgeZoneRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          example: "Centro Histórico Peak Extended"
+        polygon:
+          type: array
+          minItems: 3
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        multiplier:
+          type: number
+          format: double
+          minimum: 1.0
+          maximum: 5.0
+          example: 1.6
+        active_from:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          example: "06:30"
+        active_to:
+          type: string
+          pattern: "^\\d{2}:\\d{2}$"
+          example: "09:30"
+        days_of_week:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+          example: [1, 2, 3, 4, 5]
+        active:
+          type: boolean
+          example: true
+
+    # ── Operating Zone Schemas ───────────────────────────────
+    OperatingZone:
+      type: object
+      required: [id, name, polygon, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "oz-001"
+        name:
+          type: string
+          description: Nombre de la zona operativa
+          example: "Quito Norte"
+        polygon:
+          type: array
+          description: Polígono que define la zona operativa
+          minItems: 3
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-01-01T00:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-03-15T10:00:00Z"
+
+    CreateOperatingZoneRequest:
+      type: object
+      required: [name, polygon]
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          example: "Valle de los Chillos"
+        polygon:
+          type: array
+          minItems: 3
+          description: Polígono de la zona
+          items:
+            $ref: "#/components/schemas/Coordinates"
+
+    UpdateOperatingZoneRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+          example: "Valle de los Chillos Ampliado"
+        polygon:
+          type: array
+          minItems: 3
+          items:
+            $ref: "#/components/schemas/Coordinates"
+        active:
+          type: boolean
+          example: true
+
+    # ── Holiday Schemas ──────────────────────────────────────
+    Holiday:
+      type: object
+      required: [id, date, name, country]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "hol-001"
+        date:
+          type: string
+          format: date
+          description: Fecha del feriado
+          example: "2026-05-24"
+        name:
+          type: string
+          description: Nombre del feriado
+          example: "Batalla de Pichincha"
+        country:
+          type: string
+          minLength: 2
+          maxLength: 2
+          description: Código ISO 3166-1 alpha-2 del país
+          example: "EC"
+
+    CreateHolidayRequest:
+      type: object
+      required: [date, name, country]
+      properties:
+        date:
+          type: string
+          format: date
+          description: Fecha del feriado
+          example: "2026-11-02"
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+          description: Nombre del feriado
+          example: "Día de los Difuntos"
+        country:
+          type: string
+          minLength: 2
+          maxLength: 2
+          description: Código ISO 3166-1 alpha-2 del país
+          example: "EC"
+
+    # ── System Parameter Schemas ─────────────────────────────
+    SystemParameter:
+      type: object
+      required: [key, value]
+      properties:
+        key:
+          type: string
+          description: Clave única del parámetro
+          example: "max_booking_advance_days"
+        value:
+          type: string
+          description: Valor del parámetro (almacenado como texto)
+          example: "7"
+        description:
+          type: string
+          description: Descripción del parámetro
+          example: "Máximo de días de anticipación para reservar"
+        updated_at:
+          type: string
+          format: date-time
+          example: "2026-03-01T10:00:00Z"
+
+    UpdateSystemParameterRequest:
+      type: object
+      required: [value]
+      properties:
+        value:
+          type: string
+          description: Nuevo valor del parámetro
+          example: "14"

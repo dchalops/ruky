@@ -1,0 +1,148 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: user-service
+    version: v1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ruky
+      component: user-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: ruky
+        component: user-service
+        version: v1
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: user-service
+          image: ghcr.io/ruky-ec/user-service:latest
+          ports:
+            - containerPort: 3002
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruky-config
+            - secretRef:
+                name: ruky-secrets
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ruky-secrets
+                  key: DB_PASSWORD
+            - name: DATABASE_URL
+              value: postgresql://ruky:$(DB_PASSWORD)@postgres:5432/user_db
+            - name: JWT_ACCESS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ruky-secrets
+                  key: JWT_SECRET
+            - name: PORT
+              value: "3002"
+            - name: UPLOAD_DIR
+              value: /app/uploads
+          volumeMounts:
+            - name: uploads
+              mountPath: /app/uploads
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3002
+            initialDelaySeconds: 20
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3002
+            initialDelaySeconds: 30
+            periodSeconds: 10
+      volumes:
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: user-service-uploads
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: user-service-uploads
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: user-service
+spec:
+  # Avatars + driver KYC documents (PII). ReadWriteOnce limits the Deployment to
+  # one node; move to object storage (S3) before scaling out.
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: user-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: user-service
+    version: v1
+spec:
+  type: ClusterIP
+  selector:
+    app: ruky
+    component: user-service
+  ports:
+    - port: 3002
+      targetPort: 3002
+      protocol: TCP
+      name: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: user-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: user-service
+    version: v1
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: user-service
+  minReplicas: 1
+  maxReplicas: 1
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+    scaleUp:
+      stabilizationWindowSeconds: 60

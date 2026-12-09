@@ -1,0 +1,855 @@
+openapi: "3.1.0"
+info:
+  title: Ruky — Pricing Service API
+  version: 1.0.0
+  description: |
+    Servicio de pricing de la plataforma Ruky.
+    Cotización de tarifas para rutas compartidas y viajes on-demand,
+    reconciliación post-viaje y gestión de surge pricing por zona.
+
+    Autenticación: JWT HS256 de auth-service (cualquier rol) o token de servicio
+    (role SERVICE, p. ej. dispatch-service para la cotización privada; `sub` puede no ser UUID).
+    Los datos de tarifa (reglas, feriados, zonas) se leen de catalog-service
+    `/api/v1/internal/*`. Sin MAPBOX_ACCESS_TOKEN la cotización privada usa una
+    estimación (distancia en línea recta × 1.35, 22 km/h).
+  contact:
+    name: Ruky Engineering
+    email: engineering@ruky.ec
+
+servers:
+  - url: http://localhost:3006
+    description: Desarrollo local
+  - url: https://api.ruky.ec
+    description: Producción (vía Kong Gateway :8000)
+
+tags:
+  - name: Quotes
+    description: Cotización de tarifas para viajes compartidos y on-demand
+  - name: Reconciliation
+    description: Reconciliación de tarifa final post-viaje
+  - name: Surge
+    description: Consulta y gestión de surge pricing por zona
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ─── Quotes ─────────────────────────────────────────────────
+  /api/v1/pricing/quotes/shared:
+    post:
+      operationId: getSharedQuote
+      tags: [Quotes]
+      summary: Cotizar tarifa para ruta compartida
+      description: |
+        Calcula la tarifa para un booking en ruta compartida.
+        Considera distancia entre paradas, número de asientos, ocupación esperada y surge activo.
+        La cotización es válida por 5 minutos (configurable en system_parameters).
+        Errores de negocio: ROUTE_NOT_FOUND, INVALID_STOPS, NO_PRICING_RULE, SCHEDULE_NOT_FOUND.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SharedQuoteRequest"
+            example:
+              route_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+              boarding_stop_id: "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e"
+              alighting_stop_id: "c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f"
+              seats: 2
+              departure_date: "2026-05-10"
+              schedule_id: "d4e5f6a7-b8c9-4d0e-1f2a-3b4c5d6e7f8a"
+      responses:
+        "200":
+          description: Cotización generada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FareQuote"
+              example:
+                quote_id: "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b"
+                base_fare: "1.5000"
+                per_km_charge: "0.3500"
+                per_stop_charge: "0.2000"
+                per_seat_charge: "0.1000"
+                surge_multiplier: "1.2500"
+                surge_amount: "0.5000"
+                subtotal: "2.7000"
+                platform_fee: "0.5400"
+                total: "3.2400"
+                currency: "USD"
+                seats: 2
+                expires_at: "2026-05-06T15:05:00Z"
+                breakdown:
+                  distance_km: "12.4000"
+                  stops_count: 5
+                  occupancy_factor: "0.7500"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Ruta, paradas o schedule no encontrados
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                route_not_found:
+                  summary: Ruta no encontrada
+                  value:
+                    type: ROUTE_NOT_FOUND
+                    title: Ruta no encontrada
+                    status: 404
+                    detail: "La ruta especificada no existe o no está activa"
+                    instance: "/api/v1/pricing/quotes/shared"
+                invalid_stops:
+                  summary: Paradas inválidas
+                  value:
+                    type: INVALID_STOPS
+                    title: Paradas inválidas
+                    status: 404
+                    detail: "Las paradas de abordaje o descenso no pertenecen a la ruta indicada"
+                    instance: "/api/v1/pricing/quotes/shared"
+                schedule_not_found:
+                  summary: Horario no encontrado
+                  value:
+                    type: SCHEDULE_NOT_FOUND
+                    title: Horario no encontrado
+                    status: 404
+                    detail: "El schedule_id proporcionado no existe o no está vigente"
+                    instance: "/api/v1/pricing/quotes/shared"
+        "422":
+          description: Sin regla de pricing aplicable
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: NO_PRICING_RULE
+                title: Sin regla de pricing
+                status: 422
+                detail: "No existe una regla de pricing aplicable para esta ruta y configuración"
+                instance: "/api/v1/pricing/quotes/shared"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/pricing/quotes/ondemand:
+    post:
+      operationId: getOnDemandQuote
+      tags: [Quotes]
+      summary: Cotizar tarifa para viaje on-demand (Fase 2)
+      description: |
+        Calcula la tarifa para un viaje privado on-demand.
+        Usa la API de Mapbox Directions para obtener distancia y duración estimadas.
+        Aplica surge si hay uno activo en la zona del origen.
+        La cotización es válida por 5 minutos (configurable en system_parameters).
+        Errores de negocio: ORIGIN_OUTSIDE_ZONE, DESTINATION_OUTSIDE_ZONE, CATEGORY_NOT_FOUND, NO_PRICING_RULE, MAPBOX_ERROR.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OnDemandQuoteRequest"
+            example:
+              origin:
+                latitude: -0.1807
+                longitude: -78.4678
+              destination:
+                latitude: -0.2105
+                longitude: -78.4912
+              category_id: "f6a7b8c9-d0e1-4f2a-3b4c-5d6e7f8a9b0c"
+      responses:
+        "200":
+          description: Cotización generada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FareQuote"
+              example:
+                quote_id: "a7b8c9d0-e1f2-4a3b-4c5d-6e7f8a9b0c1d"
+                base_fare: "2.0000"
+                per_km_charge: "0.4000"
+                per_stop_charge: "0.0000"
+                per_seat_charge: "0.0000"
+                surge_multiplier: "1.5000"
+                surge_amount: "1.2000"
+                subtotal: "3.6000"
+                platform_fee: "0.7200"
+                total: "4.3200"
+                currency: "USD"
+                seats: 1
+                expires_at: "2026-05-06T15:05:00Z"
+                breakdown:
+                  distance_km: "8.7000"
+                  stops_count: 0
+                  occupancy_factor: "1.0000"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: Categoría no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: CATEGORY_NOT_FOUND
+                title: Categoría no encontrada
+                status: 404
+                detail: "La categoría de vehículo especificada no existe"
+                instance: "/api/v1/pricing/quotes/ondemand"
+        "422":
+          description: Origen/destino fuera de zona o sin regla de pricing
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                origin_outside:
+                  summary: Origen fuera de zona de cobertura
+                  value:
+                    type: ORIGIN_OUTSIDE_ZONE
+                    title: Origen fuera de zona
+                    status: 422
+                    detail: "El punto de origen no se encuentra dentro de ninguna zona de cobertura"
+                    instance: "/api/v1/pricing/quotes/ondemand"
+                destination_outside:
+                  summary: Destino fuera de zona de cobertura
+                  value:
+                    type: DESTINATION_OUTSIDE_ZONE
+                    title: Destino fuera de zona
+                    status: 422
+                    detail: "El punto de destino no se encuentra dentro de ninguna zona de cobertura"
+                    instance: "/api/v1/pricing/quotes/ondemand"
+                no_pricing_rule:
+                  summary: Sin regla de pricing
+                  value:
+                    type: NO_PRICING_RULE
+                    title: Sin regla de pricing
+                    status: 422
+                    detail: "No existe una regla de pricing aplicable para esta categoría y zona"
+                    instance: "/api/v1/pricing/quotes/ondemand"
+        "502":
+          description: Error al consultar proveedor externo
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: MAPBOX_ERROR
+                title: Error de servicio externo
+                status: 502
+                detail: "No se pudo obtener la ruta desde Mapbox Directions API. Intenta nuevamente"
+                instance: "/api/v1/pricing/quotes/ondemand"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/pricing/quotes/{id}:
+    get:
+      operationId: getQuoteById
+      tags: [Quotes]
+      summary: Obtener cotización por ID
+      description: |
+        Retorna los detalles de una cotización previamente generada (desde cache).
+        Errores de negocio: QUOTE_NOT_FOUND, QUOTE_EXPIRED.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID de la cotización"
+      responses:
+        "200":
+          description: Cotización encontrada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FareQuote"
+              example:
+                quote_id: "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b"
+                base_fare: "1.5000"
+                per_km_charge: "0.3500"
+                per_stop_charge: "0.2000"
+                per_seat_charge: "0.1000"
+                surge_multiplier: "1.2500"
+                surge_amount: "0.5000"
+                subtotal: "2.7000"
+                platform_fee: "0.5400"
+                total: "3.2400"
+                currency: "USD"
+                seats: 2
+                expires_at: "2026-05-06T15:05:00Z"
+                breakdown:
+                  distance_km: "12.4000"
+                  stops_count: 5
+                  occupancy_factor: "0.7500"
+        "404":
+          description: Cotización no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: QUOTE_NOT_FOUND
+                title: Cotización no encontrada
+                status: 404
+                detail: "La cotización solicitada no existe"
+                instance: "/api/v1/pricing/quotes/{id}"
+        "410":
+          description: Cotización expirada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: QUOTE_EXPIRED
+                title: Cotización expirada
+                status: 410
+                detail: "La cotización ha expirado. Solicita una nueva cotización"
+                instance: "/api/v1/pricing/quotes/{id}"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─── Reconciliation ────────────────────────────────────────
+  /api/v1/pricing/reconcile:
+    post:
+      operationId: reconcileFare
+      tags: [Reconciliation]
+      x-internal: true
+      summary: Reconciliar tarifa post-viaje
+      description: |
+        Reconcilia la tarifa final tras completar un viaje.
+        Llamado internamente por booking-service al finalizar un trip.
+        Para rutas compartidas: recalcula basado en ocupación real.
+        Para on-demand: upfront pricing (el cliente paga la tarifa cotizada).
+        Errores de negocio: QUOTE_NOT_FOUND, BOOKING_NOT_FOUND, ALREADY_RECONCILED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReconcileRequest"
+            example:
+              booking_id: "b8c9d0e1-f2a3-4b4c-5d6e-7f8a9b0c1d2e"
+              quote_id: "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b"
+              actual_distance_km: "13.2000"
+              actual_duration_minutes: 35
+              actual_stops: 4
+      responses:
+        "200":
+          description: Reconciliación completada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciliation"
+              example:
+                reconciliation_id: "c9d0e1f2-a3b4-4c5d-6e7f-8a9b0c1d2e3f"
+                original_amount: "3.2400"
+                final_amount: "2.9800"
+                adjustment: "-0.2600"
+                adjustment_reason: "Ocupación real superior a la estimada (4 vs 3 pasajeros)"
+                platform_fee: "0.5960"
+                driver_earning: "2.3840"
+        "404":
+          description: Cotización o booking no encontrado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                quote_not_found:
+                  summary: Cotización no encontrada
+                  value:
+                    type: QUOTE_NOT_FOUND
+                    title: Cotización no encontrada
+                    status: 404
+                    detail: "La cotización asociada al booking no existe"
+                    instance: "/api/v1/pricing/reconcile"
+                booking_not_found:
+                  summary: Booking no encontrado
+                  value:
+                    type: BOOKING_NOT_FOUND
+                    title: Booking no encontrado
+                    status: 404
+                    detail: "El booking_id proporcionado no existe en el sistema"
+                    instance: "/api/v1/pricing/reconcile"
+        "409":
+          description: Booking ya reconciliado
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ALREADY_RECONCILED
+                title: Ya reconciliado
+                status: 409
+                detail: "El booking ya fue reconciliado previamente. No se permite doble reconciliación"
+                instance: "/api/v1/pricing/reconcile"
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  # ─── Surge ─────────────────────────────────────────────────
+  /api/v1/pricing/surge:
+    get:
+      operationId: getSurgeInfo
+      tags: [Surge]
+      security: []
+      summary: Consultar surge activo para una ubicación
+      description: |
+        Retorna el multiplicador de surge activo para la ubicación proporcionada.
+        Si no hay surge activo en la zona, retorna multiplier=1.0 y active=false.
+        Endpoint público, no requiere autenticación.
+      parameters:
+        - name: latitude
+          in: query
+          required: true
+          schema:
+            type: number
+            format: double
+            minimum: -90
+            maximum: 90
+          description: "Latitud del punto de consulta"
+          example: -0.1807
+        - name: longitude
+          in: query
+          required: true
+          schema:
+            type: number
+            format: double
+            minimum: -180
+            maximum: 180
+          description: "Longitud del punto de consulta"
+          example: -78.4678
+      responses:
+        "200":
+          description: Información de surge para la ubicación
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SurgeInfo"
+              examples:
+                surge_active:
+                  summary: Surge activo en la zona
+                  value:
+                    zone_id: "d0e1f2a3-b4c5-4d6e-7f8a-9b0c1d2e3f4a"
+                    zone_name: "Centro Histórico Quito"
+                    multiplier: "1.5000"
+                    expires_at: "2026-05-06T15:30:00Z"
+                    active: true
+                no_surge:
+                  summary: Sin surge activo
+                  value:
+                    zone_id: null
+                    zone_name: null
+                    multiplier: "1.0000"
+                    expires_at: null
+                    active: false
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/pricing/surge/{zone_id}:
+    put:
+      operationId: updateSurgeMultiplier
+      tags: [Surge]
+      x-internal: true
+      summary: Actualizar multiplicador de surge en una zona
+      description: |
+        Establece o actualiza el multiplicador de surge para una zona específica.
+        Llamado internamente por analytics-service o admin.
+        El multiplicador debe estar entre 1.0 y 5.0.
+        Errores de negocio: ZONE_NOT_FOUND, INVALID_MULTIPLIER.
+      parameters:
+        - name: zone_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "ID de la zona de surge"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSurgeRequest"
+            example:
+              multiplier: "1.7500"
+              expires_at: "2026-05-06T16:00:00Z"
+              reason: "Alta demanda por hora pico vespertina"
+      responses:
+        "200":
+          description: Surge actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SurgeInfo"
+              example:
+                zone_id: "d0e1f2a3-b4c5-4d6e-7f8a-9b0c1d2e3f4a"
+                zone_name: "Centro Histórico Quito"
+                multiplier: "1.7500"
+                expires_at: "2026-05-06T16:00:00Z"
+                active: true
+        "404":
+          description: Zona no encontrada
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: ZONE_NOT_FOUND
+                title: Zona no encontrada
+                status: 404
+                detail: "La zona de surge especificada no existe"
+                instance: "/api/v1/pricing/surge/{zone_id}"
+        "422":
+          description: Multiplicador fuera de rango
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                type: INVALID_MULTIPLIER
+                title: Multiplicador inválido
+                status: 422
+                detail: "El multiplicador debe estar entre 1.0 y 5.0"
+                instance: "/api/v1/pricing/surge/{zone_id}"
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+# ═══════════════════════════════════════════════════════════════
+# COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token RS256 — expiración 15 min"
+
+  # ─── Request Schemas ─────────────────────────────────────────
+  schemas:
+    SharedQuoteRequest:
+      type: object
+      required: [route_id, boarding_stop_id, alighting_stop_id, seats, departure_date, schedule_id]
+      properties:
+        route_id:
+          type: string
+          format: uuid
+          description: "ID de la ruta compartida (catalog-service)"
+        boarding_stop_id:
+          type: string
+          format: uuid
+          description: "ID de la parada de abordaje"
+        alighting_stop_id:
+          type: string
+          format: uuid
+          description: "ID de la parada de descenso"
+        seats:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: "Número de asientos a reservar"
+        departure_date:
+          type: string
+          format: date
+          description: "Fecha de salida (YYYY-MM-DD)"
+        schedule_id:
+          type: string
+          format: uuid
+          description: "ID del horario programado (catalog-service)"
+
+    OnDemandQuoteRequest:
+      type: object
+      required: [origin, destination, category_id]
+      properties:
+        origin:
+          $ref: "#/components/schemas/GeoPoint"
+        destination:
+          $ref: "#/components/schemas/GeoPoint"
+        category_id:
+          type: string
+          format: uuid
+          description: "ID de la categoría de vehículo (catalog-service)"
+
+    GeoPoint:
+      type: object
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          description: "Latitud WGS84"
+        longitude:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          description: "Longitud WGS84"
+
+    ReconcileRequest:
+      type: object
+      required: [booking_id, quote_id, actual_distance_km, actual_duration_minutes, actual_stops]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+          description: "ID del booking completado (booking-service)"
+        quote_id:
+          type: string
+          format: uuid
+          description: "ID de la cotización original"
+        actual_distance_km:
+          type: string
+          format: decimal
+          description: "Distancia real recorrida en kilómetros"
+        actual_duration_minutes:
+          type: integer
+          minimum: 0
+          description: "Duración real del viaje en minutos"
+        actual_stops:
+          type: integer
+          minimum: 0
+          description: "Número real de paradas realizadas"
+
+    UpdateSurgeRequest:
+      type: object
+      required: [multiplier, expires_at, reason]
+      properties:
+        multiplier:
+          type: string
+          format: decimal
+          description: "Multiplicador de surge (1.0 a 5.0)"
+        expires_at:
+          type: string
+          format: date-time
+          description: "Fecha y hora de expiración del surge"
+        reason:
+          type: string
+          maxLength: 500
+          description: "Razón del ajuste de surge"
+
+    # ─── Response Schemas ────────────────────────────────────────
+    FareQuote:
+      type: object
+      description: "Cotización de tarifa generada para un viaje"
+      required: [quote_id, base_fare, per_km_charge, per_stop_charge, per_seat_charge, surge_multiplier, surge_amount, subtotal, platform_fee, total, currency, seats, expires_at, breakdown]
+      properties:
+        quote_id:
+          type: string
+          format: uuid
+          description: "ID único de la cotización"
+        base_fare:
+          type: string
+          format: decimal
+          description: "Tarifa base del viaje"
+        per_km_charge:
+          type: string
+          format: decimal
+          description: "Cargo por kilómetro recorrido"
+        per_stop_charge:
+          type: string
+          format: decimal
+          description: "Cargo por parada intermedia"
+        per_seat_charge:
+          type: string
+          format: decimal
+          description: "Cargo por asiento adicional"
+        surge_multiplier:
+          type: string
+          format: decimal
+          description: "Multiplicador de surge aplicado (1.0 si no hay surge)"
+        surge_amount:
+          type: string
+          format: decimal
+          description: "Monto adicional por surge"
+        subtotal:
+          type: string
+          format: decimal
+          description: "Subtotal antes de comisión de plataforma"
+        platform_fee:
+          type: string
+          format: decimal
+          description: "Comisión de la plataforma"
+        total:
+          type: string
+          format: decimal
+          description: "Total a pagar por el cliente"
+        currency:
+          type: string
+          description: "Moneda ISO 4217"
+          example: "USD"
+        seats:
+          type: integer
+          description: "Número de asientos cotizados"
+        expires_at:
+          type: string
+          format: date-time
+          description: "Fecha y hora de expiración de la cotización (5 min)"
+        breakdown:
+          $ref: "#/components/schemas/FareBreakdown"
+
+    FareBreakdown:
+      type: object
+      description: "Desglose detallado del cálculo de la tarifa"
+      required: [distance_km, stops_count, occupancy_factor]
+      properties:
+        distance_km:
+          type: string
+          format: decimal
+          description: "Distancia del tramo en kilómetros"
+        stops_count:
+          type: integer
+          description: "Número de paradas entre abordaje y descenso"
+        occupancy_factor:
+          type: string
+          format: decimal
+          description: "Factor de ocupación del vehículo (0.0 a 1.0)"
+
+    Reconciliation:
+      type: object
+      description: "Resultado de la reconciliación de tarifa post-viaje"
+      required: [reconciliation_id, original_amount, final_amount, adjustment, adjustment_reason, platform_fee, driver_earning]
+      properties:
+        reconciliation_id:
+          type: string
+          format: uuid
+          description: "ID único de la reconciliación"
+        original_amount:
+          type: string
+          format: decimal
+          description: "Monto original cotizado"
+        final_amount:
+          type: string
+          format: decimal
+          description: "Monto final cobrado al cliente"
+        adjustment:
+          type: string
+          format: decimal
+          description: "Diferencia: final - original (negativo = descuento)"
+        adjustment_reason:
+          type: string
+          description: "Explicación del ajuste aplicado"
+        platform_fee:
+          type: string
+          format: decimal
+          description: "Comisión de la plataforma sobre el monto final"
+        driver_earning:
+          type: string
+          format: decimal
+          description: "Ganancia neta del conductor"
+
+    SurgeInfo:
+      type: object
+      description: "Información de surge pricing para una zona"
+      required: [zone_id, zone_name, multiplier, expires_at, active]
+      properties:
+        zone_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "ID de la zona de surge (null si no hay surge)"
+        zone_name:
+          type: string
+          nullable: true
+          description: "Nombre de la zona de surge"
+        multiplier:
+          type: string
+          format: decimal
+          description: "Multiplicador de surge (1.0 si no hay surge activo)"
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Expiración del surge actual (null si no hay surge)"
+        active:
+          type: boolean
+          description: "true si hay surge activo en la zona"
+
+    # ─── Error Schema (RFC 7807) ─────────────────────────────────
+    Error:
+      type: object
+      description: "Formato de error RFC 7807 (Problem Details)"
+      required: [type, title, status, detail, instance]
+      properties:
+        type:
+          type: string
+          description: "Código de error de negocio (ej: QUOTE_NOT_FOUND, NO_PRICING_RULE)"
+        title:
+          type: string
+          description: "Título legible del error"
+        status:
+          type: integer
+          description: "HTTP status code"
+        detail:
+          type: string
+          description: "Descripción detallada para el usuario"
+        instance:
+          type: string
+          description: "URI del endpoint que generó el error"
+        errors:
+          type: array
+          description: "Detalle de errores de validación por campo"
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+  # ─── Reusable Responses ──────────────────────────────────────
+  responses:
+    BadRequest:
+      description: "400 — Solicitud inválida"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: VALIDATION_ERROR
+            title: Datos de entrada inválidos
+            status: 400
+            detail: "Uno o más campos no cumplen las validaciones requeridas"
+            instance: "/api/v1/pricing/..."
+            errors:
+              - field: seats
+                message: "Debe ser un entero entre 1 y 10"
+
+    Unauthorized:
+      description: "401 — Token ausente, inválido o expirado"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: UNAUTHORIZED
+            title: No autenticado
+            status: 401
+            detail: "Token de acceso ausente, inválido o expirado"
+            instance: "/api/v1/pricing/..."
+
+    Forbidden:
+      description: "403 — Permisos insuficientes para la operación"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: FORBIDDEN
+            title: Acceso denegado
+            status: 403
+            detail: "Tu rol no tiene permisos para esta operación"
+            instance: "/api/v1/pricing/..."
+
+    TooManyRequests:
+      description: "429 — Límite de solicitudes excedido"
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: "Segundos hasta poder reintentar"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            type: RATE_LIMITED
+            title: Demasiadas solicitudes
+            status: 429
+            detail: "Has excedido el límite de solicitudes. Intenta en 60 segundos"
+            instance: "/api/v1/pricing/..."

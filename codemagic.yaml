@@ -1,0 +1,42 @@
+# Codemagic (https://codemagic.io, plan gratis: ~500 min/mes de Mac M2).
+# Compila la app del pasajero para iPhone SIN firmar → ruky-pasajero.ipa.
+# El .ipa se instala con Sideloadly (Windows) firmándolo con un Apple ID
+# gratuito en cada iPhone (la instalación dura 7 días; luego se reinstala).
+workflows:
+  ios-pasajero-sin-firma:
+    name: iOS pasajero (.ipa sin firmar)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      flutter: 3.41.6
+      xcode: latest
+      cocoapods: default
+    cache:
+      cache_paths:
+        - $HOME/.pub-cache
+        - $HOME/Library/Caches/CocoaPods
+    triggering:
+      events: []   # solo manual, desde el panel de Codemagic
+    scripts:
+      - name: Dependencias
+        script: |
+          cd ruky_app
+          flutter pub get
+          cd ios && pod install --repo-update
+      - name: Compilar (sin firma)
+        script: |
+          cd ruky_app
+          flutter build ios --release --no-codesign \
+            --dart-define=FLAVOR=prod \
+            --dart-define=PRIVATE_RIDE_ENABLED=true \
+            --dart-define=API_BASE_URL=https://api.ruky.kuntur.tech
+      - name: Empaquetar .ipa
+        script: |
+          cd ruky_app
+          rm -rf Payload ruky-pasajero.ipa
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry ruky-pasajero.ipa Payload
+          ls -la ruky-pasajero.ipa
+    artifacts:
+      - ruky_app/ruky-pasajero.ipa

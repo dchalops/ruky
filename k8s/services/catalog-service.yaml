@@ -1,0 +1,127 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: catalog-service
+    version: v1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ruky
+      component: catalog-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: ruky
+        component: catalog-service
+        version: v1
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: catalog-service
+          image: ghcr.io/ruky-ec/catalog-service:latest
+          ports:
+            - containerPort: 3003
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruky-config
+            - secretRef:
+                name: ruky-secrets
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ruky-secrets
+                  key: DB_PASSWORD
+            # DB_PASSWORD debe ser URL-safe (se interpola en la URL)
+            - name: DATABASE_URL
+              value: postgresql://ruky:$(DB_PASSWORD)@postgres:5432/catalog_db
+            # Pool pg directo para consultas PostGIS (postgis.service.ts)
+            - name: PG_HOST
+              value: postgres
+            - name: PG_PORT
+              value: "5432"
+            - name: PG_USER
+              value: ruky
+            - name: PG_PASSWORD
+              value: $(DB_PASSWORD)
+            - name: PG_DATABASE
+              value: catalog_db
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 3003
+            initialDelaySeconds: 20
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 3003
+            initialDelaySeconds: 30
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: catalog-service
+    version: v1
+spec:
+  type: ClusterIP
+  selector:
+    app: ruky
+    component: catalog-service
+  ports:
+    - port: 3003
+      targetPort: 3003
+      protocol: TCP
+      name: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: catalog-service
+  namespace: ruky-staging
+  labels:
+    app: ruky
+    component: catalog-service
+    version: v1
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: catalog-service
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+    scaleUp:
+      stabilizationWindowSeconds: 60
