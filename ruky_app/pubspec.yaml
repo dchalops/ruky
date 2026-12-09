@@ -46,7 +46,7 @@ dependencies:
 
   # Firebase
   firebase_core: ^3.0.0
-  firebase_messaging: ^15.0.0
+  firebase_messaging: ^15.2.10
 
   # UI
   cached_network_image: ^3.3.0
@@ -57,7 +57,7 @@ dependencies:
   # Utils
   logger: ^2.3.0
   uuid: ^4.4.0
-  share_plus: ^9.0.0
+  share_plus: ^10.1.4
   url_launcher: ^6.3.0
   image_picker: ^1.1.0
   file_picker: ^8.0.7
